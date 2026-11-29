@@ -1,5 +1,5 @@
 const DEFAULT_PAGER_URL = "https://pager.ofloo.io"
-import { chmodSync, statSync } from "node:fs"
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs"
 // 0 = no server-side age filter: queued pages are still delivered, and old ones
 // are marked STALE. Set PAGER_MAX_AGE_MS to a positive value to expire pages
 // older than that on the server (they are dropped and never delivered).
@@ -81,7 +81,7 @@ export const PagerPlugin = async ({ client, directory }) => {
     try {
       const mtimeMs = statSync(sessionPath).mtimeMs
       if (mtimeMs === sessionCache.mtimeMs) return sessionCache.token
-      const token = ((await Bun.file(sessionPath).text()).trim()) || null
+      const token = (existsSync(sessionPath) ? readFileSync(sessionPath, "utf-8").trim() : "") || null
       sessionCache = { mtimeMs, token }
       return token
     } catch {
@@ -100,7 +100,7 @@ export const PagerPlugin = async ({ client, directory }) => {
       if (!response.ok) return null
       const created = (await response.json())?.uuid
       if (!created) return null
-      await Bun.write(sessionPath, created + "\n")
+      writeFileSync(sessionPath, created + "\n")
       try {
         chmodSync(sessionPath, 0o600)
       } catch {}
