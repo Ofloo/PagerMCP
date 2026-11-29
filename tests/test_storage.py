@@ -2226,7 +2226,7 @@ def test_access_log_off_by_default(monkeypatch):
     assert configure_access_log() is None
 
 
-def test_pager_plugin_syntax():
+def test_pager_plugin_source_contract():
     plugin_path = Path("plugins/pager.js")
     assert plugin_path.exists()
     content = plugin_path.read_text(encoding="utf-8")
@@ -2241,6 +2241,14 @@ def test_pager_plugin_syntax():
     assert "DEFAULT_MAX_AGE_MS" in content
     assert "max_age_seconds" in content
     assert "STALE" in content
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Pager Plugin wake-up test requires Node.js; see README")
+def test_pager_plugin_wakes_idle_session():
+    subprocess.run(
+        ["node", "--experimental-default-type=module", "--test", "tests/pager_plugin.test.mjs"],
+        cwd=Path(__file__).resolve().parents[1], check=True, timeout=8,
+    )
 
 
 def test_plugin_acknowledges_and_scopes_sessions():

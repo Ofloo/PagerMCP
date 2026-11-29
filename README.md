@@ -73,6 +73,14 @@ mkdir -p ~/.config/opencode/plugins
 cp plugins/pager.js ~/.config/opencode/plugins/pager.js
 ```
 
+OpenCode 1.19.6 discovers this global file automatically; installing a second copy as a package can start two listeners for the same mailbox. To check the JavaScript module and its wake-up path without touching a live mailbox, run this from the repository root (Node 20.10+):
+
+```sh
+node --experimental-default-type=module --test tests/pager_plugin.test.mjs
+```
+
+The test imports the plugin, serves a queued test page, and checks that the existing session in the right project receives it **before** the relay is acknowledged. Pytest runs this check when Node is installed. If `Pager Plugin loaded for …` is missing, check the module first: a JavaScript syntax error occurs before the plugin can write its own log line.
+
 The client reads or creates the current session key in `.pager_session` and repairs its ownership. Run the client with `--user "$(id -u):$(id -g)"` so the mounted project file belongs to the host user. `PAGER_UID` and `PAGER_GID` can override the ownership when the container must run as root.
 
 Restart OpenCode after installing or updating the plugin. The plugin's system instruction also tells every model to run long-running commands (builds, compiles, docker, test suites, uploads >10s) in the background with `pager.sh --fork --run "<cmd>" --log /tmp/pager-job.log --tail 15 --job-id "<id>"` and to end its turn immediately — never polling or waiting for the result, because the pager notification arrives automatically. A successful load is written to the OpenCode log as `Pager Plugin loaded for <project-directory>`. The plugin also adds automatic system guidance explaining how the AI should interpret pagerberichten. The default PagerMCP URL is `https://pager.ofloo.io`, so no environment variable is required. Set `PAGER_URL` only when using another server. You may also set `PAGER_SESSION_FILE` or `PAGER_SESSION_ID`. The plugin reads the UUID from each project's `.pager_session`, reconnects after errors, and logs failures through OpenCode without polling PagerMCP. When a page arrives and there is no active session in that project, the plugin **creates** one instead of leaving the page queued — a page wakes a session, it does not wait for one.
