@@ -130,6 +130,16 @@ export const PagerPlugin = async ({ client, directory }) => {
     knownSessions = new Set(local.map((session) => session.id))
     const candidate = local.sort((left, right) => String(right.time?.updated ?? right.updated ?? "").localeCompare(String(left.time?.updated ?? left.updated ?? "")))[0]
     activeSession = candidate?.id ?? null
+    if (!activeSession) {
+      // A page must WAKE a session, not wait for one to become active: create a
+      // fresh session in this project when there is none to deliver into.
+      const created = unwrap(await client.session.create({ body: {} }))
+      const createdId = created?.id ?? created?.session?.id ?? created?.info?.id
+      if (createdId) {
+        knownSessions.add(createdId)
+        activeSession = createdId
+      }
+    }
     return activeSession
   }
 
