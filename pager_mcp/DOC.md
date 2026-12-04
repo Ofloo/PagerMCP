@@ -195,6 +195,15 @@ client                instance B (unknown UUID)       instance A (owner)
 - `PAGER_PUBLIC_URL` is your peering hostname: the public base URL you hand
   out to your peers.
 
+**Burst reconciliation.** A mailbox created while a peer was unreachable (or
+concurrently on two instances) is marked *burst*. On reconnect the instances
+exchange `GET`/`POST /mesh/burst` — only a rotating `sha256` hash, `created_at`,
+`epoch` and the instance URL, never the UUID or message content. The **oldest
+`created_at` wins** (epoch as tie-breaker): the younger side hands its pages
+over via the move protocol (merged, deduplicated on page-id, nothing lost) and
+leaves a 302 tombstone, while the winner keeps the mailbox. The marker expires
+with `MESSAGE_TTL_DAYS` (default 7 days).
+
 ## Ecosystem
 
 - **PagerMCP** — the server and protocol (this project).

@@ -231,6 +231,8 @@ A server is standalone by default. With `PAGER_PEERS=host1,host2` it joins a **o
 
 Abuse is fenced off with a **peer blacklist**: static via `PAGER_PEER_BLACKLIST`, and dynamic when a peer floods queries (`MESH_PEER_MAX_QPM`, temporarily blacklisted for `MESH_BLACKLIST_SECONDS`). Operators who want a closed mesh set `MESH_OPEN_QUERIES=0` (only configured peers are answered). Set `PAGER_PUBLIC_URL` to the instance's own base URL — **your peering hostname, the one you hand out to your peers** (required for useful redirects; a startup warning is printed if peers are configured without it). `GET /settings` → `mesh` reports the effective configuration.
 
+**Burst reconciliation (v0.17.0).** A mailbox created while a peer was unreachable, or concurrently on two instances, is marked *burst*. On reconnect the instances exchange `GET`/`POST /mesh/burst` — only the rotating `sha256` hash, `created_at`, `epoch` and the owning instance URL, never the UUID or message content. A duplicate is resolved by **oldest `created_at` wins** (epoch as tie-breaker): the younger side hands its pages to the winner via the move protocol (merged and deduplicated on page-id, so nothing is lost) and leaves a **302 tombstone**, while the winner keeps the mailbox. The burst marker expires with `MESSAGE_TTL_DAYS` (default 7 days), after which the mailbox is locally owned.
+
 ## Protocol documentation
 
 A fully illustrated, self-contained protocol guide (with examples and diagrams) is served at `GET /doc` — no external resources are fetched.

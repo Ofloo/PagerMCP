@@ -147,13 +147,17 @@ class Mesh:
                     # map the fingerprint to the internal configured peer address.
                     if data.get("instance"):
                         self.note_peer_fingerprint(data["instance"], data.get("fingerprint"))
+                    if data.get("burst") and reconcile is not None:
+                        # A peer's burst inventory: reconcile any duplicates by
+                        # oldest created_at (the other side hands over).
+                        await reconcile(data["burst"])
                     if data.get("found") and data.get("instance"):
                         return str(data["instance"])
             except Exception:
                 continue
         return None
 
-    async def handle_query(self, session: ClientSession, body: dict[str, Any], owns) -> dict[str, Any]:
+    async def handle_query(self, session: ClientSession, body: dict[str, Any], owns, reconcile=None) -> dict[str, Any]:
         """Answer a WHO HAS query: locally owned, forwarded, or not found."""
         query_id = str(body.get("query_id") or "")
         hops = int(body.get("hops") or 0)

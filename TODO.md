@@ -1,5 +1,19 @@
 # TODO
 
+## Split-brain / burst reconciliation (v0.17.0)
+
+**Status: GEÏMPLEMENTEERD in v0.17.0.** Een mailbox die ontstaat terwijl een
+peer onbereikbaar is (of gelijktijdig op twee instances) wordt **burst**
+gemarkeerd. Bij herstel wisselen de instances `GET`/`POST /mesh/burst` uit met
+alleen de roterende `sha256`-hash, `created_at`, `epoch` en de instance-URL —
+nooit de UUID of berichtinhoud. Bij een duplicaat wint de **oudste
+`created_at`** (epoch als tie-breaker); de jongere kant draagt de pages over via
+het move-protocol (merge op page-id, dedupe, geen verlies) en laat een **302
+tombstone** achter, terwijl de winnaar de mailbox houdt. De marker verloopt met
+`MESSAGE_TTL_DAYS` (default 7 dagen), daarna is de mailbox lokaal eigendom.
+Gedekt door `test_burst_reconciliation_oldest_created_at_wins` (unit) en
+burst-contractchecks in `tests/e2e_live.py`.
+
 ## Hub / multi-instance roaming (later uit te werken door eigenaar)
 
 **Status: GEÏMPLEMENTEERD als peer-mesh in v0.14.x. De hub-as-party-line variant is daarmee achterhaald en wordt niet gebouwd.**

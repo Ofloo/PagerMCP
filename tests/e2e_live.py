@@ -222,6 +222,17 @@ def main():
         # a blacklisted peer is refused
         s, d = req("POST", "/mesh/query", {"fingerprint": "deadbeef", "query_id": str(uuidmod.uuid4()), "hops": 1}, timeout=8)
         check("mesh query answers when not blacklisted", s in (200, 403))
+        # burst reconciliation: an unconfirmed mailbox is listed hash-only and
+        # inventory exchange is accepted
+        burst_uuid = str(uuidmod.uuid4())
+        req("GET", f"/mailboxes/{burst_uuid}/messages")
+        s, b = req("GET", "/mesh/burst")
+        entries = b.get("mailboxes", []) if isinstance(b, dict) else []
+        check("mesh burst inventory is hash-only",
+              s == 200 and isinstance(entries, list) and len(entries) >= 1
+              and all("hash" in m and "token" not in m and "uuid" not in m and "instance" in m for m in entries), b)
+        s, d = req("POST", "/mesh/burst", {"mailboxes": []})
+        check("mesh burst exchange accepted", s == 200 and d.get("reconciled") is True, d)
 
     # --- move protocol: migrate a mailbox to the peer and get a tombstone ---
     if PEER:

@@ -2198,6 +2198,53 @@ async def test_move_mailbox_migrates_state_and_tombstones_source(monkeypatch):
         await b.close()
 
 
+@pytest.mark.asyncio
+async def test_burst_reconciliation_oldest_created_at_wins(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:9")
+    url_a = "http://127.0.0.1:18891"
+    url_b = "http://127.0.0.1:18892"
+    token = str(uuid.uuid4())
+
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_a)
+    app_a = build_app()
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_b)
+    app_b = build_app()
+    a = TestClient(TestServer(app_a, host="127.0.0.1", port=18891))
+    b = TestClient(TestServer(app_b, host="127.0.0.1", port=18892))
+    await a.start_server()
+    await b.start_server()
+    try:
+        # split-brain: dezelfde mailbox ontstaat lokaal op beide (geen peers)
+        resp = await a.get(f"/mailboxes/{token}/messages")
+        assert resp.status == 200
+        await asyncio.sleep(0.01)  # A is aantoonbaar ouder
+        resp = await b.get(f"/mailboxes/{token}/messages")
+        assert resp.status == 200
+        # B heeft een bericht in de duplicaat
+        await b.post("/notify", json={"uuid": token, "message": "van B"})
+
+        # herstel: B ziet A's burst-inventaris (alleen hashes, geen UUIDs)
+        inv = await (await a.get("/mesh/burst")).json()
+        assert inv["mailboxes"], "A moet zijn burst-mailbox in de inventaris hebben"
+        assert all("hash" in m and "token" not in m for m in inv["mailboxes"])
+        resp = await b.post("/mesh/burst", json={"mailboxes": inv["mailboxes"]})
+        assert resp.status == 200
+
+        # de oudste created_at wint: B is tombstone en verwijst naar A
+        after = await b.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+        assert after.status == 302
+        assert after.headers["Location"].startswith(url_a)
+        # A heeft de gemergde inhoud van B (geen berichtverlies)
+        msgs = await (await a.get(f"/mailboxes/{token}/messages")).json()
+        assert any(m["message"] == "van B" for m in msgs["messages"]), msgs
+        # B's burst is opgeruimd, A's burst blijft (A is de winnaar, geen tombstone)
+        assert (await (await b.get("/mesh/burst")).json())["mailboxes"] == []
+    finally:
+        await a.close()
+        await b.close()
+
+
 def test_access_log_masks_uuid(tmp_path, monkeypatch):
     from pager_mcp.server import configure_access_log
     import logging

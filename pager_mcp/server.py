@@ -317,9 +317,10 @@ def build_app() -> web.Application:
         session = push_state["session"]
         if session is None or session.closed:
             raise web.HTTPServiceUnavailable(text="mesh is not ready")
-        data = await mesh.handle_query(session, body, mesh_owns)
+        data = await mesh.handle_query(session, body, mesh_owns, reconcile_burst)
         if p2p_key_id:
             data["fingerprint"] = p2p_key_id
+        data["burst"] = burst_inventory()
         if data.get("error") in ("hop limit exceeded", "hops not in sync"):
             return web.json_response(data, status=403)
         return web.json_response(data)
@@ -348,7 +349,56 @@ def build_app() -> web.Application:
                         target = await mesh.query(session, "mailbox", token)
                         if target:
                             return web.Response(status=302, headers={"Location": target + request.path_qs})
+                    # Unconfirmed, locally-created mailbox: mark it burst until
+                    # reconciliation with the peers (oldest created_at wins).
+                    store.mark_burst(token, time.time())
         return await handler(request)
+
+    def burst_inventory() -> list[dict]:
+        # Only sha256 hashes + creation time + epoch + our public URL, so the
+        # other side can hand the mailbox over to us. No UUIDs on the wire.
+        return [{"hash": mesh.hash_for(record["token"]), "created_at": record["created_at"], "epoch": record["epoch"], "instance": mesh_public_url} for record in store.burst_inventory()]
+
+    async def reconcile_burst(inventory: list[dict]) -> None:
+        """Resolve duplicates by oldest created_at: the peer that is older wins.
+
+        For every local burst mailbox for which the peer has an older
+        created_at, hand it over via the existing move protocol and tombstone it
+        (never recreate it here). The merge on the other side dedupes by page id.
+        """
+        session = push_state["session"]
+        if session is None or session.closed:
+            return
+        for record in inventory:
+            for local in list(store.burst_inventory()):
+                token = local["token"]
+                created_at = local["created_at"]
+                if mesh.hash_for(token) != record.get("hash"):
+                    continue
+                record_key = (record.get("created_at", 0), record.get("epoch", 0))
+                local_key = (created_at, local["epoch"])
+                if record_key < local_key:
+                    state = store.export_mailbox(token)
+                    if state is None:
+                        store.clear_burst(token)
+                        continue
+                    try:
+                        async with session.post(f"{record.get('instance')}/mesh/move", json=state, timeout=ClientTimeout(total=10), allow_redirects=False) as resp:
+                            if resp.status == 200:
+                                store.mark_moved(token, record.get("instance"))
+                                store.clear_burst(token)
+                    except Exception:
+                        pass
+
+    async def mesh_burst(request: web.Request) -> web.Response:
+        if request.method == "GET":
+            return web.json_response({"mailboxes": burst_inventory(), "instance": mesh_public_url, "fingerprint": p2p_key_id})
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="invalid JSON") from exc
+        await reconcile_burst(body.get("mailboxes", []))
+        return web.json_response({"reconciled": True})
 
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"status": "ok"})
@@ -552,9 +602,13 @@ def build_app() -> web.Application:
         if not token:
             raise web.HTTPBadRequest(text="uuid is required")
         incoming_epoch = int(body.get("epoch", 0))
-        if store.has_mailbox(token) and store.epoch(token) >= incoming_epoch:
+        # Burst reconciliation is a merge (dedupe on page-id), never a conflict:
+        # the older created_at wins and the other side is handed over with a
+        # tombstone, but both message sets are kept.
+        if body.get("created_at") is None and store.has_mailbox(token) and store.epoch(token) >= incoming_epoch:
             return web.json_response({"moved": False, "reason": "epoch is not newer"}, status=409)
-        store.import_mailbox(body)
+        # Merge on page-id for the burst reconciliation (dedupe, no overwrite).
+        store.merge_import(body)
         return web.json_response({"moved": True, "uuid": token})
 
     async def new_mailbox(_: web.Request) -> web.Response:
@@ -1111,7 +1165,7 @@ def build_app() -> web.Application:
 
     app = web.Application(client_max_size=max_bytes)
     app.middlewares.append(mesh_discovery)
-    app.add_routes([web.post("/mesh/query", mesh_query), web.get("/healthz", health), web.get("/version", version), web.get("/settings", settings_endpoint), web.get("/", root), web.get("/rfc", rfc), web.get("/privacy", privacy), web.get("/doc", doc), web.get("/sample/{name}", sample), web.post("/mailboxes", new_mailbox), web.post("/mailboxes/{token}/move", move_mailbox), web.post("/mesh/move", mesh_move), web.post("/mailboxes/{token}/invite", create_invite), web.get("/invite/{slug}", get_invite), web.get("/invite/{slug}/qr", invite_qr), web.post("/notify", notify), web.get("/mailboxes/{token}/messages", pending), web.post("/mailboxes/{token}/consume", consume), web.post("/mailboxes/{token}/ack", ack), web.get("/mailboxes/{token}/wait", wait), web.get("/mailboxes/{token}/events", events), web.post("/mailboxes/{token}/subscriptions", add_subscription), web.get("/mailboxes/{token}/subscriptions", list_subscriptions), web.delete("/mailboxes/{token}/subscriptions/{sub_id}", remove_subscription), web.delete("/mailboxes/{token}/subscriptions", remove_subscriptions), web.get("/mailboxes/{token}/status", mailbox_status), web.get("/mailboxes/{token}/mode", get_mode), web.post("/mailboxes/{token}/mode", set_mode)])
+    app.add_routes([web.get("/mesh/burst", mesh_burst), web.post("/mesh/burst", mesh_burst), web.post("/mesh/query", mesh_query), web.get("/healthz", health), web.get("/version", version), web.get("/settings", settings_endpoint), web.get("/", root), web.get("/rfc", rfc), web.get("/privacy", privacy), web.get("/doc", doc), web.get("/sample/{name}", sample), web.post("/mailboxes", new_mailbox), web.post("/mailboxes/{token}/move", move_mailbox), web.post("/mesh/move", mesh_move), web.post("/mailboxes/{token}/invite", create_invite), web.get("/invite/{slug}", get_invite), web.get("/invite/{slug}/qr", invite_qr), web.post("/notify", notify), web.get("/mailboxes/{token}/messages", pending), web.post("/mailboxes/{token}/consume", consume), web.post("/mailboxes/{token}/ack", ack), web.get("/mailboxes/{token}/wait", wait), web.get("/mailboxes/{token}/events", events), web.post("/mailboxes/{token}/subscriptions", add_subscription), web.get("/mailboxes/{token}/subscriptions", list_subscriptions), web.delete("/mailboxes/{token}/subscriptions/{sub_id}", remove_subscription), web.delete("/mailboxes/{token}/subscriptions", remove_subscriptions), web.get("/mailboxes/{token}/status", mailbox_status), web.get("/mailboxes/{token}/mode", get_mode), web.post("/mailboxes/{token}/mode", set_mode)])
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     return app

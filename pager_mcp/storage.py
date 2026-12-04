@@ -42,6 +42,7 @@ class MailboxStore:
         self.p2p_max_entries = p2p_max_entries
         self.invites: dict[str, dict] = {}
         self.epochs: dict[str, int] = {}
+        self.burst: dict[str, float] = {}
         self.moved_to: dict[str, str] = {}
         self.p2p_max_per_mailbox = p2p_max_per_mailbox
         self.lock = threading.RLock()
@@ -62,6 +63,7 @@ class MailboxStore:
             self.db.execute("CREATE TABLE IF NOT EXISTS invites (slug TEXT PRIMARY KEY, u1 TEXT NOT NULL, u2 TEXT, s TEXT, n TEXT, i TEXT, expires REAL NOT NULL, scheme TEXT NOT NULL DEFAULT 'pagerapp', chat INTEGER NOT NULL DEFAULT 0)")
             self.db.execute("CREATE TABLE IF NOT EXISTS mailbox_epochs (token TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 0)")
             self.db.execute("CREATE TABLE IF NOT EXISTS moved_mailboxes (token TEXT PRIMARY KEY, destination TEXT NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS burst_mailboxes (token TEXT PRIMARY KEY, created_at REAL NOT NULL)")
             self.db.execute("CREATE INDEX IF NOT EXISTS p2p_dedupe_expires_idx ON p2p_dedupe(expires_at)")
             self.db.execute("CREATE INDEX IF NOT EXISTS p2p_dedupe_seen_idx ON p2p_dedupe(seen_at)")
             # Purge scans these columns on every cleanup tick.
@@ -92,6 +94,7 @@ class MailboxStore:
             self.db.execute("DELETE FROM push_subscriptions WHERE expires <= ?", (now,))
             self.db.execute("DELETE FROM push_subscriptions WHERE token NOT IN (SELECT token FROM mailboxes) AND token NOT IN (SELECT DISTINCT token FROM pages)")
             self.db.execute("DELETE FROM p2p_dedupe WHERE expires_at <= ?", (now,))
+            self.db.execute("DELETE FROM burst_mailboxes WHERE created_at < ?", (now - self.message_ttl if self.message_ttl else 0,))
             self.db.execute("DELETE FROM invites WHERE expires <= ?", (now,))
             self.db.commit()
         else:
@@ -170,13 +173,22 @@ class MailboxStore:
     def export_mailbox(self, token: str) -> dict | None:
         if not self.has_mailbox(token):
             return None
-        return {
+        state = {
             "uuid": token,
             "epoch": self.epoch(token),
             "pages": [{"id": p.id, "payload": p.payload, "created_at": p.created_at, "acked": p.acked} for p in self.pending(token)],
             "subscriptions": [{"id": s.id, "channel": s.channel, "endpoint": s.endpoint, "keys": s.keys, "created": s.created, "renewed": s.renewed, "expires": s.expires, "warned": s.warned} for s in self.subscriptions_for(token)],
             "modes": self.modes.get(token, 0),
         }
+        # A burst mailbox carries its creation time so the receiving side knows
+        # this is a reconciliation merge, not a normal move (no epoch conflict).
+        if self.db:
+            row = self.db.execute("SELECT created_at FROM burst_mailboxes WHERE token = ?", (token,)).fetchone()
+            if row:
+                state["created_at"] = row[0]
+        elif token in self.burst:
+            state["created_at"] = self.burst[token]
+        return state
 
     def import_mailbox(self, state: dict) -> None:
         token = state["uuid"]
@@ -220,6 +232,55 @@ class MailboxStore:
             row = self.db.execute("SELECT destination FROM moved_mailboxes WHERE token = ?", (token,)).fetchone()
             return row[0] if row else None
         return self.moved_to.get(token)
+
+    def mark_burst(self, token: str, created_at: float) -> None:
+        """An unconfirmed, locally-created mailbox is marked burst until reconciled.
+
+        created_at is the creation time of the oldest *message* when available,
+        else the mailbox creation time. It decides who wins on reconnect: the
+        oldest created_at wins, and the other side is handed over with a
+        tombstone. The burst flag expires with MESSAGE_TTL_DAYS.
+        """
+        if self.db:
+            self.db.execute("INSERT OR REPLACE INTO burst_mailboxes (token, created_at) VALUES (?, ?)", (token, created_at))
+            self.db.commit()
+        else:
+            self.burst[token] = created_at
+
+    def burst_inventory(self) -> list[dict]:
+        """Only hashes + creation times, never the raw UUID or message content."""
+        if self.db:
+            rows = self.db.execute("SELECT token, created_at FROM burst_mailboxes").fetchall()
+            return [{"token": row[0], "created_at": row[1], "epoch": self.epoch(row[0])} for row in rows]
+        return [{"token": token, "created_at": created_at, "epoch": self.epoch(token)} for token, created_at in self.burst.items()]
+
+    def clear_burst(self, token: str) -> None:
+        if self.db:
+            self.db.execute("DELETE FROM burst_mailboxes WHERE token = ?", (token,))
+            self.db.commit()
+        else:
+            self.burst.pop(token, None)
+
+    def merge_import(self, state: dict) -> None:
+        """Import a mailbox while merging on page-id (dedupe, keep created_at/acked)."""
+        token = state["uuid"]
+        self.touch(token)
+        existing_ids = {p.id for p in self.pending(token)}
+        for page in state.get("pages", []):
+            if page["id"] in existing_ids:
+                continue  # never overwrite an existing page (dedupe on id)
+            with self.lock:
+                if self.db:
+                    self.db.execute("INSERT INTO pages VALUES(?,?,?,?,?)", (page["id"], token, json.dumps(page["payload"]), page["created_at"], 1 if page.get("acked") else 0))
+                else:
+                    last_seen, pages = self.mailboxes[token]
+                    pages.append(Page(page["id"], token, page["payload"], page["created_at"], page.get("acked", False)))
+                    self.mailboxes[token] = (last_seen, pages)
+            if self.db:
+                self.db.commit()
+        for sub in state.get("subscriptions", []):
+            self.add_subscription(token, sub["channel"], sub["endpoint"], sub.get("keys"))
+        self.set_epoch(token, max(self.epoch(token), int(state.get("epoch", 0))))
 
     def mailbox_tokens(self) -> list[str]:
         """All mailbox tokens this instance knows (for mesh ownership checks)."""
