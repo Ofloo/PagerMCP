@@ -4,7 +4,7 @@
 set -eu
 
 PAGER_VERSION="v0.17.0"
-PAGER_BUILD="157"
+PAGER_BUILD="158"
 PAGER_PORT="8080"
 
 if [ -w /etc/pkg/FreeBSD.conf ]; then
