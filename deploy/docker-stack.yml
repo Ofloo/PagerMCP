@@ -25,7 +25,7 @@ version: "3.9"
 services:
   pagermcp:
     # Bump this on every release. Keep it a concrete version tag (or digest).
-    image: ofloo/pagermcp:v0.16.0
+    image: ofloo/pagermcp:v0.17.0
     environment:
       MODE: "server"
       PORT: "8080"
@@ -62,7 +62,7 @@ services:
       # P2P_GPG_ENABLED: "1"
       # Federatie: one-sided peer mesh (leeg = standalone).
       PAGER_PUBLIC_URL: "https://pager.ofloo.io"
-      PAGER_PEERS: "https://glow-daniel-vacuum-wagner.trycloudflare.com,https://intended-annotated-anderson-chubby.trycloudflare.com,https://stunning-mold-requiring-exotic.trycloudflare.com"
+      PAGER_PEERS: "https://test-a.pager.ofloo.io,https://test-b.pager.ofloo.io"
       # PAGER_PEER_BLACKLIST: "192.0.2.10"
       # Invites: TTL + scheme-prefix.
       # INVITE_TTL_SECONDS: "86400"
