@@ -5,7 +5,7 @@
 # Usage: ./run.sh [version]
 set -eu
 
-version="${1:-0.16.0}"
+version="${1:-v0.17.0}"
 
 podman run -d --name pagermcp \
     -p 8080:8080 \
