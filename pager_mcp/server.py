@@ -1202,11 +1202,11 @@ def configure_access_log() -> logging.Logger | None:
 def drop_privileges() -> None:
     """Root at start (backwards compatible), then run as an unprivileged user.
 
-    Fixes ownership of DATA_DIR (including an existing SQLite database from an
-    older, root-run image) and of an existing access log, then drops to
-    PAGER_UID/PAGER_GID (default: nobody, 65534). A no-op when the process
-    already runs unprivileged (e.g. the Bastille/Pot jails, which start as the
-    `pagermcp` user).
+    Fixes ownership of DATA_DIR (including an existing SQLite database and the
+    GPG keyring from an older, differently-owned run) recursively, and of an
+    existing access log, then drops to PAGER_UID/PAGER_GID (default: nobody,
+    65534). A no-op when the process already runs unprivileged (e.g. the Pot
+    wrapper, which su's to the `pagermcp` user).
     """
     if os.geteuid() != 0:
         return
@@ -1216,11 +1216,12 @@ def drop_privileges() -> None:
     if data_dir:
         os.makedirs(data_dir, exist_ok=True)
         os.chown(data_dir, uid, gid)
-        for entry in os.scandir(data_dir):
-            try:
-                os.chown(entry.path, uid, gid)
-            except OSError:
-                pass
+        for root, dirs, files in os.walk(data_dir):
+            for name in dirs + files:
+                try:
+                    os.chown(os.path.join(root, name), uid, gid)
+                except OSError:
+                    pass
     log_file = os.getenv("PAGER_LOG_FILE", "")
     if log_file and os.path.exists(log_file):
         try:
