@@ -22,7 +22,7 @@ load_rc_config "${name}"
 
 pidfile="/var/db/pagermcp/pagermcp.pid"
 command="/usr/sbin/daemon"
-command_args="-u ${pagermcp_user} -p ${pidfile} -o /dev/null /usr/local/bin/pagermcp"
+command_args="-p ${pidfile} -o /dev/null /usr/local/bin/pagermcp"
 procname="/usr/local/bin/python3.12"
 required_files="/usr/local/lib/pagermcp/pager_mcp/server.py"
 
