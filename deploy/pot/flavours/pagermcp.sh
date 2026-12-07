@@ -3,7 +3,7 @@
 # Same application and environment configuration as the Docker/Bastille deployments.
 set -eu
 
-PAGER_VERSION="v0.17.1"
+PAGER_VERSION="0.17.1"
 PAGER_BUILD="163"
 PAGER_PORT="8080"
 

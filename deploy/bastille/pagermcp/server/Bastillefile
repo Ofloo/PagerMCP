@@ -9,7 +9,7 @@
 # Apply with:  bastille template <jail> pagermcp/server
 # Override the version with: --arg PAGER_VERSION=0.10.0
 
-ARG PAGER_VERSION=v0.17.1
+ARG PAGER_VERSION=0.17.1
 # Build number reported from /version. Docker tags use their sequential build
 # number (v0.10.0 = 52, latest = 53); a Bastille install uses the next number
 # (54) so the install type is distinguishable from the build alone.
