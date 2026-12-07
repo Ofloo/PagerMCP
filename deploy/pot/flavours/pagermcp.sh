@@ -3,8 +3,8 @@
 # Same application and environment configuration as the Docker/Bastille deployments.
 set -eu
 
-PAGER_VERSION="0.17.1"
-PAGER_BUILD="163"
+PAGER_VERSION="0.17.2"
+PAGER_BUILD="168"
 PAGER_PORT="8080"
 
 if [ -w /etc/pkg/FreeBSD.conf ]; then
