@@ -205,9 +205,12 @@ def main():
         with _u.urlopen(r_peer, timeout=12) as resp:
             peer_uuid = json.loads(resp.read())["uuid"]
         import http.client
-        host = BASE.split("://")[1].split(":")[0]
-        port = BASE.rsplit(":", 1)[1]
-        conn = http.client.HTTPConnection(host, int(port), timeout=15)
+        from urllib.parse import urlsplit as _urlsplit
+        _p = _urlsplit(BASE)
+        _host = _p.hostname
+        _port = _p.port or (443 if _p.scheme == "https" else 80)
+        _conn_cls = http.client.HTTPSConnection if _p.scheme == "https" else http.client.HTTPConnection
+        conn = _conn_cls(_host, _port, timeout=15)
         conn.request("GET", f"/mailboxes/{peer_uuid}/messages")
         r = conn.getresponse()
         check("mesh per-hop redirect to peer's public URL", r.status == 302, f"{r.status} {r.headers.get('Location','')}")
@@ -241,9 +244,12 @@ def main():
         s, d = req("POST", f"/mailboxes/{mv}/move", {"to": PEER})
         check("move accepted", s == 200 and d.get("moved") is True, d)
         import http.client
-        host = BASE.split("://")[1].split(":")[0]
-        port = BASE.rsplit(":", 1)[1]
-        conn = http.client.HTTPConnection(host, int(port), timeout=15)
+        from urllib.parse import urlsplit as _urlsplit
+        _p = _urlsplit(BASE)
+        _host = _p.hostname
+        _port = _p.port or (443 if _p.scheme == "https" else 80)
+        _conn_cls = http.client.HTTPSConnection if _p.scheme == "https" else http.client.HTTPConnection
+        conn = _conn_cls(_host, _port, timeout=15)
         conn.request("GET", f"/mailboxes/{mv}/messages")
         r = conn.getresponse()
         check("move tombstone 302 to peer", r.status == 302 and r.headers.get("Location", "").startswith(PEER), f"{r.status}")
