@@ -11,7 +11,7 @@ deployments. Pot requires **ZFS** (`zfs.ko` and a pool).
 pkg install -y pot
 
 # Pot needs a ZFS pool. With no spare disk you can use a file-backed pool:
-truncate -s 6G /var/pot-vdev
+truncate -s 4G /var/pot-vdev   # sparse; size it to the free space on /
 zpool create -f -O compression=on -O atime=off potpool /var/pot-vdev
 
 # Point Pot at that pool (defaults come from pot.default.conf):
