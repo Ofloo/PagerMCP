@@ -346,7 +346,7 @@ def build_app() -> web.Application:
                 if token not in store.mailbox_tokens():
                     session = push_state["session"]
                     if session is not None and not session.closed:
-                        target = await mesh.query(session, "mailbox", token)
+                        target = await mesh.query(session, "mailbox", token, reconcile=reconcile_burst)
                         if target:
                             return web.Response(status=302, headers={"Location": target + request.path_qs})
                     # Unconfirmed, locally-created mailbox: mark it burst until

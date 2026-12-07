@@ -2245,6 +2245,45 @@ async def test_burst_reconciliation_oldest_created_at_wins(monkeypatch):
         await b.close()
 
 
+@pytest.mark.asyncio
+async def test_mesh_query_answers_with_nonempty_burst_inventory(monkeypatch):
+    # Regressie: een peer met een niet-lege burst-inventaris moet gewoon
+    # antwoorden. _ask_peers verwees eerder naar een niet-bestaande naam
+    # (reconcile) zodra de inventaris niet leeg was, waardoor elke query stil
+    # faalde en de 302-roaming brak.
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    url_a = "http://127.0.0.1:18893"
+    url_b = "http://127.0.0.1:18894"
+
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_a)
+    monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:9")
+    app_a = build_app()
+    a = TestClient(TestServer(app_a, host="127.0.0.1", port=18893))
+
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_b)
+    monkeypatch.setenv("PAGER_PEERS", url_a)
+    app_b = build_app()
+    b = TestClient(TestServer(app_b, host="127.0.0.1", port=18894))
+
+    await a.start_server()
+    await b.start_server()
+    try:
+        # A krijgt een burst-mailbox (onbekend, peers onbereikbaar)
+        burst = str(uuid.uuid4())
+        assert (await a.get(f"/mailboxes/{burst}/messages")).status == 200
+        inv = await (await a.get("/mesh/burst")).json()
+        assert inv["mailboxes"], "A moet een niet-lege burst-inventaris hebben"
+
+        # A heeft ook een gewone mailbox; B moet daarnaar redirecten
+        owned = (await (await a.post("/mailboxes")).json())["uuid"]
+        resp = await b.get(f"/mailboxes/{owned}/messages", allow_redirects=False)
+        assert resp.status == 302, resp
+        assert resp.headers["Location"].startswith(url_a)
+    finally:
+        await a.close()
+        await b.close()
+
+
 def test_access_log_masks_uuid(tmp_path, monkeypatch):
     from pager_mcp.server import configure_access_log
     import logging

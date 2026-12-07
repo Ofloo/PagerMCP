@@ -110,7 +110,7 @@ class Mesh:
                 return peer_url
         return None
 
-    async def query(self, session: ClientSession, kind: str, value: str) -> str | None:
+    async def query(self, session: ClientSession, kind: str, value: str, reconcile=None) -> str | None:
         """Ask the mesh WHO HAS <value>; return the owner's base URL.
 
         Mailbox lookups carry a rotating hash (privacy); fingerprint lookups
@@ -131,9 +131,9 @@ class Mesh:
             body = {"time": now, "hash": self.hash_for(value, now), "query_id": query_id, "hops": self.max_hops, "started": started, "origin": self.public_url}
         if self.own_fingerprint:
             body["origin_fingerprint"] = self.own_fingerprint
-        return await self._ask_peers(session, body, exclude=None)
+        return await self._ask_peers(session, body, exclude=None, reconcile=reconcile)
 
-    async def _ask_peers(self, session: ClientSession, body: dict[str, Any], exclude: str | None) -> str | None:
+    async def _ask_peers(self, session: ClientSession, body: dict[str, Any], exclude: str | None, reconcile=None) -> str | None:
         for peer in self.peers:
             if peer == exclude or self.is_blacklisted(peer):
                 continue
@@ -193,7 +193,7 @@ class Mesh:
         if self._seen(query_id):
             return {"found": False, "seen": True}
         forwarded = {**body, "hops": hops - 1, "origin": self.public_url}
-        instance = await self._ask_peers(session, forwarded, exclude=origin)
+        instance = await self._ask_peers(session, forwarded, exclude=origin, reconcile=reconcile)
         if not instance:
             return {"found": False}
         # Per-hop redirects: the requester is sent to ME (the next hop in the
