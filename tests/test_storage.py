@@ -2369,3 +2369,165 @@ def test_client_waits_in_bounded_slices_and_acks():
     assert "timeout_seconds" in content
     assert "/ack" in content
     assert "PAGER_MCP_WAIT_SECONDS" in content
+
+
+@pytest.mark.asyncio
+async def test_move_notify_during_transfer_is_rejected(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    received = []
+
+    async def slow_move(request):
+        received.append(await request.json())
+        await asyncio.sleep(0.5)
+        return web.json_response({"moved": True})
+
+    dest = web.Application()
+    dest.router.add_post("/mesh/move", slow_move)
+    dest_client = TestClient(TestServer(dest, host="127.0.0.1", port=18901))
+    await dest_client.start_server()
+    try:
+        src = TestClient(TestServer(build_app(), host="127.0.0.1", port=18902))
+        await src.start_server()
+        try:
+            token = (await (await src.post("/mailboxes")).json())["uuid"]
+            await src.post("/notify", json={"uuid": token, "message": "before move"})
+            move = asyncio.create_task(src.post(f"/mailboxes/{token}/move", json={"to": "http://127.0.0.1:18901"}))
+            await asyncio.sleep(0.15)
+            during = await src.post("/notify", json={"uuid": token, "message": "during move"})
+            assert during.status == 503, during.status
+            resp = await move
+            assert resp.status == 200, resp.status
+            assert len(received) == 1
+            messages = [p["payload"].get("message") for p in received[0]["pages"]]
+            assert messages == ["before move"], messages
+            after = await src.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+            assert after.status == 302
+        finally:
+            await src.close()
+    finally:
+        await dest_client.close()
+
+
+@pytest.mark.asyncio
+async def test_move_retry_after_unconfirmed_is_idempotent(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    calls = []
+
+    async def flaky_move(request):
+        calls.append(await request.json())
+        if len(calls) == 1:
+            return web.json_response({"moved": False}, status=500)
+        return web.json_response({"moved": True})
+
+    dest = web.Application()
+    dest.router.add_post("/mesh/move", flaky_move)
+    dest_client = TestClient(TestServer(dest, host="127.0.0.1", port=18903))
+    await dest_client.start_server()
+    try:
+        src = TestClient(TestServer(build_app(), host="127.0.0.1", port=18904))
+        await src.start_server()
+        try:
+            token = (await (await src.post("/mailboxes")).json())["uuid"]
+            await src.post("/notify", json={"uuid": token, "message": "keep me"})
+            first = await src.post(f"/mailboxes/{token}/move", json={"to": "http://127.0.0.1:18903"})
+            assert first.status == 502, first.status
+            # The source kept the mailbox (no tombstone) and can retry.
+            assert (await src.get(f"/mailboxes/{token}/messages", allow_redirects=False)).status == 200
+            second = await src.post(f"/mailboxes/{token}/move", json={"to": "http://127.0.0.1:18903"})
+            assert second.status == 200, second.status
+            assert len(calls) == 2 and calls[0]["epoch"] == calls[1]["epoch"]
+            assert (await src.get(f"/mailboxes/{token}/messages", allow_redirects=False)).status == 302
+        finally:
+            await src.close()
+    finally:
+        await dest_client.close()
+
+
+@pytest.mark.asyncio
+async def test_move_back_clears_tombstone_and_equal_epoch_is_idempotent(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    a = TestClient(TestServer(build_app(), host="127.0.0.1", port=18905))
+    b = TestClient(TestServer(build_app(), host="127.0.0.1", port=18906))
+    await a.start_server()
+    await b.start_server()
+    try:
+        token = (await (await a.post("/mailboxes")).json())["uuid"]
+        await a.post("/notify", json={"uuid": token, "message": "hello"})
+        url_a, url_b = "http://127.0.0.1:18905", "http://127.0.0.1:18906"
+        assert (await a.post(f"/mailboxes/{token}/move", json={"to": url_b})).status == 200
+        assert (await a.get(f"/mailboxes/{token}/messages", allow_redirects=False)).status == 302
+        # A stale move (lower epoch) must not overwrite the tombstone.
+        stale = {"uuid": token, "epoch": 0, "pages": [], "subscriptions": [], "modes": 0}
+        assert (await a.post("/mesh/move", json=stale)).status == 409
+        # Move back: the higher epoch must clear A's tombstone (no redirect loop).
+        assert (await b.post(f"/mailboxes/{token}/move", json={"to": url_a})).status == 200
+        back = await a.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+        assert back.status == 200, back.status
+        assert [m["message"] for m in (await back.json())["messages"]] == ["hello"]
+        assert (await b.get(f"/mailboxes/{token}/messages", allow_redirects=False)).status == 302
+        # Replaying the same epoch at the destination merges idempotently.
+        same = {"uuid": token, "epoch": 2, "pages": [], "subscriptions": [], "modes": 0}
+        assert (await a.post("/mesh/move", json=same)).status == 200
+    finally:
+        await a.close()
+        await b.close()
+
+
+def test_burst_marker_lives_mailbox_ttl():
+    store = MailboxStore(None, 30 * 86400, 7 * 86400, 128)
+    now = time.time()
+    young, old = str(uuid.uuid4()), str(uuid.uuid4())
+    store.mark_burst(young, now - 8 * 86400)   # older than message TTL, younger than mailbox TTL
+    store.mark_burst(old, now - 31 * 86400)    # older than mailbox TTL
+    store.purge()
+    tokens = {entry["token"] for entry in store.burst_inventory()}
+    assert young in tokens
+    assert old not in tokens
+
+
+@pytest.mark.asyncio
+async def test_hop_budget_mismatch_is_clamped(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    monkeypatch.setenv("MESH_QUERY_HOPS", "5")
+    client = TestClient(TestServer(build_app(), host="127.0.0.1", port=18907))
+    await client.start_server()
+    try:
+        r = await client.post("/mesh/query", json={"fingerprint": "deadbeef", "query_id": str(uuid.uuid4()), "hops": 2, "started": 2})
+        assert r.status == 200 and "error" not in await r.json()
+        r = await client.post("/mesh/query", json={"fingerprint": "deadbeef", "query_id": str(uuid.uuid4()), "hops": 3, "started": 2})
+        assert r.status == 403
+        r = await client.post("/mesh/query", json={"fingerprint": "deadbeef", "query_id": str(uuid.uuid4()), "hops": 0})
+        assert r.status == 403
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unhealthy_peer_is_skipped():
+    from pager_mcp.mesh import Mesh
+
+    class Resp:
+        status = 503
+        async def json(self):
+            return {}
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+
+    class Session:
+        def __init__(self):
+            self.calls = 0
+        def post(self, *args, **kwargs):
+            self.calls += 1
+            return Resp()
+
+    mesh = Mesh("http://127.0.0.1:9", "", "http://me")
+    session = Session()
+    body = {"query_id": str(uuid.uuid4()), "hash": "x", "hops": 1, "started": 5, "origin": "http://me"}
+    assert await mesh._ask_peers(session, body, exclude=None) is None
+    assert session.calls == 1
+    assert mesh.is_unhealthy("http://127.0.0.1:9")
+    # The unhealthy peer is skipped, so no second connection is attempted.
+    assert await mesh._ask_peers(session, body, exclude=None) is None
+    assert session.calls == 1

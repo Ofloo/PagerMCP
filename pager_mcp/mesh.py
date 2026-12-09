@@ -38,6 +38,8 @@ class Mesh:
         blacklist_seconds: int = 3600,
     ) -> None:
         self.peers = _split(peers)
+        self.unhealthy: dict[str, float] = {}
+        self.unhealthy_seconds = int(__import__('os').getenv('MESH_PEER_COOLDOWN_SECONDS', '60'))
         self.static_blacklist = set(_split(blacklist))
         self.public_url = public_url.rstrip("/")
         self.hash_period = hash_period
@@ -71,6 +73,17 @@ class Mesh:
             return True
         until = self.dynamic_blacklist.get(peer) or self.dynamic_blacklist.get(self._peer_host(peer), 0)
         return bool(until and until > time.time())
+
+    def is_unhealthy(self, peer: str) -> bool:
+        until = self.unhealthy.get(peer, 0)
+        return bool(until and until > time.time())
+
+    def note_unhealthy(self, peer: str) -> None:
+        if self.unhealthy_seconds > 0:
+            self.unhealthy[peer] = time.time() + self.unhealthy_seconds
+
+    def clear_unhealthy(self, peer: str) -> None:
+        self.unhealthy.pop(peer, None)
 
     def note_query(self, peer: str) -> bool:
         """Track per-peer query rates; abusive peers are blacklisted for a while."""
@@ -135,13 +148,17 @@ class Mesh:
 
     async def _ask_peers(self, session: ClientSession, body: dict[str, Any], exclude: str | None, reconcile=None) -> str | None:
         for peer in self.peers:
-            if peer == exclude or self.is_blacklisted(peer):
+            if peer == exclude or self.is_blacklisted(peer) or self.is_unhealthy(peer):
                 continue
             try:
                 async with session.post(f"{peer}/mesh/query", json=body, timeout=ClientTimeout(total=8), allow_redirects=False) as response:
                     if response.status != 200:
+                        # 403/5xx/timeout: skip this peer for a while so it does
+                        # not add latency to every WHO HAS.
+                        self.note_unhealthy(peer)
                         continue
                     data = await response.json()
+                    self.clear_unhealthy(peer)
                     # Only a response that actually reports an owning instance may
                     # teach a fingerprint mapping. A not-found response must never
                     # map the fingerprint to the internal configured peer address.
@@ -154,6 +171,7 @@ class Mesh:
                     if data.get("found") and data.get("instance"):
                         return str(data["instance"])
             except Exception:
+                self.note_unhealthy(peer)
                 continue
         return None
 
@@ -172,18 +190,17 @@ class Mesh:
         # Enforce the hop limit: an inflated hop count (a peer setting more than
         # the maximum) or an exhausted query (the "Nth hop" beyond the limit)
         # is denied, not silently answered with "not found".
-        if hops > self.max_hops or hops <= 0:
+        if hops <= 0:
             return {"found": False, "error": "hop limit exceeded"}
         # A peer must keep the hop bookkeeping in sync: the remaining budget can
         # never exceed what the query started with, otherwise the link is out
         # of sync and the query is rejected.
         if hops > started:
             return {"found": False, "error": "hops not in sync"}
-        # The whole mesh uses ONE hop budget: a query from a server configured
-        # with a different MESH_QUERY_HOPS would make the chain inconsistent,
-        # so it is rejected as out of sync.
-        if started != self.max_hops:
-            return {"found": False, "error": "hops not in sync"}
+        # Operators may run different MESH_QUERY_HOPS values. Instead of breaking
+        # the whole chain with a 403, clamp the incoming budget to our own maximum
+        # (still protected against amplification).
+        hops = min(hops, self.max_hops)
         # Two query shapes: WHOHAS <fingerprint> (a public key id) and
         # WHOHAS <unixtime> <sha256> (a mailbox hash with its timestamp).
         # Only a recognised value yields "I have it".

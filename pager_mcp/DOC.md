@@ -186,8 +186,9 @@ client                instance B (unknown UUID)       instance A (owner)
 - Unknown everywhere → the mailbox is simply created locally (standalone
   behaviour).
 - Queries are forwarded with a hop limit and a query-id seen-set (no loops);
-  **all servers in a mesh share the same hop budget** (`MESH_QUERY_HOPS`), and
-  an out-of-sync budget or an exceeded limit is denied with `403`.
+  a receiver clamps an incoming budget to its own `MESH_QUERY_HOPS` (mixed
+  budgets work; no amplification), while `hops > started` or `hops <= 0` is
+  denied with `403`; a failing peer is skipped for `MESH_PEER_COOLDOWN_SECONDS`.
 - **Fingerprints are exchanged while peering**, so an encrypted P2P post with
   an unknown `key_id` gets a direct **302** to the peer owning that key.
 - Abusive peers are blacklisted (`PAGER_PEER_BLACKLIST`, plus a dynamic
@@ -202,7 +203,7 @@ exchange `GET`/`POST /mesh/burst` — only a rotating `sha256` hash, `created_at
 `created_at` wins** (epoch as tie-breaker): the younger side hands its pages
 over via the move protocol (merged, deduplicated on page-id, nothing lost) and
 leaves a 302 tombstone, while the winner keeps the mailbox. The marker expires
-with `MESSAGE_TTL_DAYS` (default 7 days).
+with `MAILBOX_TTL_DAYS` (default 30 days).
 
 ## Ecosystem
 
@@ -225,7 +226,12 @@ configurable (`INVITE_SCHEME` or a per-invite `scheme`) for other clients.
 `POST /mailboxes/{uuid}/move` with `{"to": "<base URL>"}` migrates a mailbox to
 another instance: the source exports the full state and then deletes it
 locally, and latecomers get a 302 to the new owner instead of a duplicate
-mailbox. The destination imports it. Higher epoch wins on conflicts.
+mailbox. While the move runs the source freezes the mailbox (`/notify` gets
+503 + Retry-After and retries), so no message is lost between export and
+delete. A failed confirmation keeps the source's copy and the client may
+retry: an equal epoch is accepted idempotently (merge). Tombstones store their
+epoch and expire with `MAILBOX_TTL_DAYS`; a higher-epoch move back clears them
+(no redirect loop), a lower one is refused.
 
 ## 10. Handy endpoints
 

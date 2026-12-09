@@ -249,6 +249,8 @@ def build_app() -> web.Application:
     push_channels = generic_channels | ({"ntfy"} if ntfy_url else set()) | ({"fcm"} if fcm_account else set())
     push_state: dict[str, Any] = {"session": None, "reaper": None, "tasks": set(), "fcm": {"account": fcm_account, "token": None, "expires": 0.0}}
     waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
+    # Mailboxes with a move in progress: token -> destination base URL.
+    moving: dict[str, str] = {}
     subscribers: dict[str, set[Subscriber]] = {}
     static_cache = {"Cache-Control": "max-age=3600"}
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -576,21 +578,37 @@ def build_app() -> web.Application:
         to = str(body.get("to") or "").rstrip("/")
         if not re.match(r"^https?://", to):
             raise web.HTTPBadRequest(text="to must be an http(s) base URL")
-        state = store.export_mailbox(token)
-        if state is None:
-            raise web.HTTPNotFound(text="mailbox not found")
-        state["epoch"] = store.epoch(token) + 1
-        session = push_state["session"]
-        if session is None or session.closed:
-            raise web.HTTPServiceUnavailable(text="move is not available yet")
-        async with session.post(f"{to}/mesh/move", json=state, timeout=ClientTimeout(total=15), allow_redirects=False) as response:
-            if response.status != 200:
+        if token in moving:
+            raise web.HTTPConflict(text="a move is already in progress for this mailbox")
+        # Freeze the mailbox for the whole export -> import -> delete window so a
+        # concurrent /notify cannot enqueue a message that the export misses.
+        moving[token] = to
+        try:
+            state = store.export_mailbox(token)
+            if state is None:
+                raise web.HTTPNotFound(text="mailbox not found")
+            state["epoch"] = store.epoch(token) + 1
+            session = push_state["session"]
+            if session is None or session.closed:
+                raise web.HTTPServiceUnavailable(text="move is not available yet")
+            try:
+                async with session.post(f"{to}/mesh/move", json=state, timeout=ClientTimeout(total=15), allow_redirects=False) as response:
+                    confirmed = response.status == 200
+            except Exception as exc:
+                # The destination may or may not have imported the state. We keep
+                # the mailbox and the client can retry: the destination accepts
+                # the same epoch idempotently and merges, so nothing is lost.
+                raise web.HTTPBadGateway(text="the destination did not confirm the move; retry") from exc
+            if not confirmed:
                 raise web.HTTPBadGateway(text="the destination refused the move")
-        store.delete_mailbox(token)
-        # Tombstone for latecomers: a request for the moved UUID must not create a
-        # duplicate mailbox here; it gets a 302 to the new owner instead.
-        store.mark_moved(token, to)
-        return web.json_response({"moved": True, "to": to})
+            store.delete_mailbox(token)
+            # Tombstone for latecomers: a request for the moved UUID must not
+            # create a duplicate mailbox here; it gets a 302 to the new owner.
+            # The epoch lets a later move back overwrite this tombstone.
+            store.mark_moved(token, to, state["epoch"])
+            return web.json_response({"moved": True, "to": to})
+        finally:
+            moving.pop(token, None)
 
     async def mesh_move(request: web.Request) -> web.Response:
         """Receive a mailbox that is being moved here from another instance."""
@@ -602,13 +620,19 @@ def build_app() -> web.Application:
         if not token:
             raise web.HTTPBadRequest(text="uuid is required")
         incoming_epoch = int(body.get("epoch", 0))
-        # Burst reconciliation is a merge (dedupe on page-id), never a conflict:
-        # the older created_at wins and the other side is handed over with a
-        # tombstone, but both message sets are kept.
-        if body.get("created_at") is None and store.has_mailbox(token) and store.epoch(token) >= incoming_epoch:
-            return web.json_response({"moved": False, "reason": "epoch is not newer"}, status=409)
-        # Merge on page-id for the burst reconciliation (dedupe, no overwrite).
+        is_burst = body.get("created_at") is not None
+        if not is_burst:
+            # A tombstone pointing at a newer move must not be overwritten by a
+            # stale one (prevents A->B->A redirect loops).
+            if store.moved_destination(token) and store.moved_epoch(token) > incoming_epoch:
+                return web.json_response({"moved": False, "reason": "stale relative to tombstone"}, status=409)
+            # Accept an equal epoch as an idempotent retry (merge, no duplicates);
+            # only a strictly newer local state refuses the move.
+            if store.has_mailbox(token) and store.epoch(token) > incoming_epoch:
+                return web.json_response({"moved": False, "reason": "epoch is not newer"}, status=409)
+        # Merge on page-id (dedupe) and clear any tombstone: the mailbox is here now.
         store.merge_import(body)
+        store.clear_moved(token)
         return web.json_response({"moved": True, "uuid": token})
 
     async def new_mailbox(_: web.Request) -> web.Response:
@@ -715,6 +739,12 @@ def build_app() -> web.Application:
             uuid.UUID(token)
         except ValueError as exc:
             raise web.HTTPUnauthorized(text="invalid UUID") from exc
+
+        if token in moving:
+            # The mailbox is being exported and deleted: a message accepted now
+            # would land after the export and be lost. Tell the sender to retry
+            # once the move has finished instead.
+            raise web.HTTPServiceUnavailable(headers={"Retry-After": "1"}, text="mailbox is being moved; retry")
 
         if payload.get("p2p"):
             # Opt-in idempotent delivery for P2P store-and-forward clients: several

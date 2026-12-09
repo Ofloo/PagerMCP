@@ -44,6 +44,8 @@ class MailboxStore:
         self.epochs: dict[str, int] = {}
         self.burst: dict[str, float] = {}
         self.moved_to: dict[str, str] = {}
+        self.moved_epochs: dict[str, int] = {}
+        self.moved_at: dict[str, float] = {}
         self.p2p_max_per_mailbox = p2p_max_per_mailbox
         self.lock = threading.RLock()
         self.db: sqlite3.Connection | None = None
@@ -62,7 +64,7 @@ class MailboxStore:
             self.db.execute("CREATE TABLE IF NOT EXISTS p2p_dedupe (mailbox TEXT NOT NULL, p2p_id TEXT NOT NULL, message_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, seen_at REAL NOT NULL, expires_at REAL NOT NULL, PRIMARY KEY (mailbox, p2p_id))")
             self.db.execute("CREATE TABLE IF NOT EXISTS invites (slug TEXT PRIMARY KEY, u1 TEXT NOT NULL, u2 TEXT, s TEXT, n TEXT, i TEXT, expires REAL NOT NULL, scheme TEXT NOT NULL DEFAULT 'pagerapp', chat INTEGER NOT NULL DEFAULT 0)")
             self.db.execute("CREATE TABLE IF NOT EXISTS mailbox_epochs (token TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 0)")
-            self.db.execute("CREATE TABLE IF NOT EXISTS moved_mailboxes (token TEXT PRIMARY KEY, destination TEXT NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS moved_mailboxes (token TEXT PRIMARY KEY, destination TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0, moved_at REAL NOT NULL DEFAULT 0)")
             self.db.execute("CREATE TABLE IF NOT EXISTS burst_mailboxes (token TEXT PRIMARY KEY, created_at REAL NOT NULL)")
             self.db.execute("CREATE INDEX IF NOT EXISTS p2p_dedupe_expires_idx ON p2p_dedupe(expires_at)")
             self.db.execute("CREATE INDEX IF NOT EXISTS p2p_dedupe_seen_idx ON p2p_dedupe(seen_at)")
@@ -77,6 +79,16 @@ class MailboxStore:
                 self.db.execute("ALTER TABLE pages ADD COLUMN acked INTEGER NOT NULL DEFAULT 0")
             except sqlite3.OperationalError:
                 pass
+            try:
+                self.db.execute("ALTER TABLE moved_mailboxes ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                self.db.execute("ALTER TABLE moved_mailboxes ADD COLUMN moved_at REAL NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
+            # Legacy tombstones get a full TTL from now on (they had no timestamp).
+            self.db.execute("UPDATE moved_mailboxes SET moved_at = ? WHERE moved_at = 0", (time.time(),))
             self.db.commit()
 
     def _expiry(self, now: float) -> float:
@@ -94,7 +106,9 @@ class MailboxStore:
             self.db.execute("DELETE FROM push_subscriptions WHERE expires <= ?", (now,))
             self.db.execute("DELETE FROM push_subscriptions WHERE token NOT IN (SELECT token FROM mailboxes) AND token NOT IN (SELECT DISTINCT token FROM pages)")
             self.db.execute("DELETE FROM p2p_dedupe WHERE expires_at <= ?", (now,))
-            self.db.execute("DELETE FROM burst_mailboxes WHERE created_at < ?", (now - self.message_ttl if self.message_ttl else 0,))
+            burst_cutoff = now - self.mailbox_ttl if self.mailbox_ttl else 0
+            self.db.execute("DELETE FROM burst_mailboxes WHERE created_at < ?", (burst_cutoff,))
+            self.db.execute("DELETE FROM moved_mailboxes WHERE moved_at < ?", (burst_cutoff,))
             self.db.execute("DELETE FROM invites WHERE expires <= ?", (now,))
             self.db.commit()
         else:
@@ -117,6 +131,12 @@ class MailboxStore:
                     del self.subscriptions[token]
             for key in [k for k, entry in self.p2p.items() if entry["expires_at"] <= now]:
                 del self.p2p[key]
+            for token in [t for t, created in self.burst.items() if created < cutoff_box]:
+                del self.burst[token]
+            for token in [t for t, moved_at in self.moved_at.items() if moved_at < cutoff_box]:
+                self.moved_to.pop(token, None)
+                self.moved_epochs.pop(token, None)
+                del self.moved_at[token]
 
     def add_invite(self, slug: str, u1: str, u2, s, n, i, expires: float, scheme: str = "pagerapp", chat: bool = False) -> None:
         record = {"slug": slug, "u1": u1, "u2": u2, "s": s, "n": n, "i": i, "expires": expires, "scheme": scheme, "chat": chat}
@@ -220,18 +240,36 @@ class MailboxStore:
             self.modes.pop(token, None)
             self.epochs.pop(token, None)
 
-    def mark_moved(self, token: str, destination: str) -> None:
+    def mark_moved(self, token: str, destination: str, epoch: int = 0) -> None:
+        now = time.time()
         if self.db:
-            self.db.execute("INSERT OR REPLACE INTO moved_mailboxes (token, destination) VALUES (?, ?)", (token, destination))
+            self.db.execute("INSERT OR REPLACE INTO moved_mailboxes (token, destination, epoch, moved_at) VALUES (?, ?, ?, ?)", (token, destination, int(epoch), now))
             self.db.commit()
         else:
             self.moved_to[token] = destination
+            self.moved_epochs[token] = int(epoch)
+            self.moved_at[token] = now
 
     def moved_destination(self, token: str) -> str | None:
         if self.db:
             row = self.db.execute("SELECT destination FROM moved_mailboxes WHERE token = ?", (token,)).fetchone()
             return row[0] if row else None
         return self.moved_to.get(token)
+
+    def moved_epoch(self, token: str) -> int:
+        if self.db:
+            row = self.db.execute("SELECT epoch FROM moved_mailboxes WHERE token = ?", (token,)).fetchone()
+            return int(row[0]) if row else 0
+        return self.moved_epochs.get(token, 0)
+
+    def clear_moved(self, token: str) -> None:
+        if self.db:
+            self.db.execute("DELETE FROM moved_mailboxes WHERE token = ?", (token,))
+            self.db.commit()
+        else:
+            self.moved_to.pop(token, None)
+            self.moved_epochs.pop(token, None)
+            self.moved_at.pop(token, None)
 
     def mark_burst(self, token: str, created_at: float) -> None:
         """An unconfirmed, locally-created mailbox is marked burst until reconciled.
