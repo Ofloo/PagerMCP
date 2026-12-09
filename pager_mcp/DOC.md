@@ -203,7 +203,7 @@ exchange `GET`/`POST /mesh/burst` — only a rotating `sha256` hash, `created_at
 `created_at` wins** (epoch as tie-breaker): the younger side hands its pages
 over via the move protocol (merged, deduplicated on page-id, nothing lost) and
 leaves a 302 tombstone, while the winner keeps the mailbox. The marker expires
-with `MAILBOX_TTL_DAYS` (default 30 days).
+with `MAILBOX_TTL_DAYS` (default 30 days). Burst inventories travel through relays too, and a burst duplicate of a mailbox owned elsewhere is handed over to its owner (merge, then a 302 tombstone).
 
 ## Ecosystem
 

@@ -2531,3 +2531,84 @@ async def test_unhealthy_peer_is_skipped():
     # The unhealthy peer is skipped, so no second connection is attempted.
     assert await mesh._ask_peers(session, body, exclude=None) is None
     assert session.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_burst_inventory_propagates_through_relay(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    token = str(uuid.uuid4())
+
+    # C owns the mailbox as a burst (oldest copy).
+    monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18912")
+    monkeypatch.setenv("PAGER_PEERS", "")
+    c_app = build_app()
+    c_app["store"].touch(token)
+    c_app["store"].enqueue(token, {"message": "from C"})
+    c_app["store"].mark_burst(token, time.time() - 100)
+    c = TestClient(TestServer(c_app, host="127.0.0.1", port=18912))
+
+    # B is a relay to C.
+    monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18911")
+    monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:18912")
+    b = TestClient(TestServer(build_app(), host="127.0.0.1", port=18911))
+
+    # A has a newer burst duplicate and peers only with B (two hops to C).
+    monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18910")
+    monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:18911")
+    a_app = build_app()
+    a_app["store"].touch(token)
+    a_app["store"].enqueue(token, {"message": "from A"})
+    a_app["store"].mark_burst(token, time.time())
+    a = TestClient(TestServer(a_app, host="127.0.0.1", port=18910))
+
+    await c.start_server()
+    await b.start_server()
+    await a.start_server()
+    try:
+        r = await a.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+        assert r.status == 302, r.status
+        assert r.headers["Location"].startswith("http://127.0.0.1:18912")
+        assert not a_app["store"].is_burst(token)
+        assert a_app["store"].moved_destination(token) == "http://127.0.0.1:18912"
+        messages = [p.payload.get("message") for p in c_app["store"].pending(token)]
+        assert "from A" in messages and "from C" in messages
+    finally:
+        await a.close()
+        await b.close()
+        await c.close()
+
+
+@pytest.mark.asyncio
+async def test_burst_duplicate_hands_over_to_owned_owner(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    token = str(uuid.uuid4())
+
+    # B owns the mailbox (non-burst).
+    monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18914")
+    monkeypatch.setenv("PAGER_PEERS", "")
+    b_app = build_app()
+    b_app["store"].touch(token)
+    b_app["store"].enqueue(token, {"message": "from B"})
+    b = TestClient(TestServer(b_app, host="127.0.0.1", port=18914))
+
+    # A has a burst duplicate with its own message and peers with B.
+    monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18913")
+    monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:18914")
+    a_app = build_app()
+    a_app["store"].touch(token)
+    a_app["store"].enqueue(token, {"message": "from A"})
+    a_app["store"].mark_burst(token, time.time())
+    a = TestClient(TestServer(a_app, host="127.0.0.1", port=18913))
+
+    await b.start_server()
+    await a.start_server()
+    try:
+        r = await a.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+        assert r.status == 302, r.status
+        assert r.headers["Location"].startswith("http://127.0.0.1:18914")
+        assert not a_app["store"].is_burst(token)
+        messages = [p.payload.get("message") for p in b_app["store"].pending(token)]
+        assert "from A" in messages and "from B" in messages
+    finally:
+        await a.close()
+        await b.close()

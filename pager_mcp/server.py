@@ -251,6 +251,8 @@ def build_app() -> web.Application:
     waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
     # Mailboxes with a move in progress: token -> destination base URL.
     moving: dict[str, str] = {}
+    # Last time we checked a burst mailbox with the peers (60s cooldown).
+    burst_checked: dict[str, float] = {}
     subscribers: dict[str, set[Subscriber]] = {}
     static_cache = {"Cache-Control": "max-age=3600"}
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -322,7 +324,12 @@ def build_app() -> web.Application:
         data = await mesh.handle_query(session, body, mesh_owns, reconcile_burst)
         if p2p_key_id:
             data["fingerprint"] = p2p_key_id
-        data["burst"] = burst_inventory()
+        own = burst_inventory()
+        downstream = data.get("burst") or []
+        if downstream:
+            seen = {(m.get("hash"), m.get("instance"), m.get("created_at")) for m in own}
+            own.extend(m for m in downstream if (m.get("hash"), m.get("instance"), m.get("created_at")) not in seen)
+        data["burst"] = own
         if data.get("error") in ("hop limit exceeded", "hops not in sync"):
             return web.json_response(data, status=403)
         return web.json_response(data)
@@ -345,16 +352,58 @@ def build_app() -> web.Application:
                     uuid.UUID(token)
                 except ValueError:
                     return await handler(request)
+                session = push_state["session"]
+                ready = session is not None and not session.closed
                 if token not in store.mailbox_tokens():
-                    session = push_state["session"]
-                    if session is not None and not session.closed:
+                    if ready:
                         target = await mesh.query(session, "mailbox", token, reconcile=reconcile_burst)
                         if target:
                             return web.Response(status=302, headers={"Location": target + request.path_qs})
                     # Unconfirmed, locally-created mailbox: mark it burst until
                     # reconciliation with the peers (oldest created_at wins).
                     store.mark_burst(token, time.time())
+                elif ready and store.is_burst(token) and time.time() >= burst_checked.get(token, 0):
+                    # A burst duplicate may also exist as an *owned* mailbox
+                    # behind a relay. Ask the peers (rate-limited); the collected
+                    # inventories also let reconcile_burst resolve burst-vs-burst
+                    # through the chain. If the owner has it non-burst, hand our
+                    # copy over (merge) and tombstone.
+                    burst_checked[token] = time.time() + 60
+                    target, inventories = await mesh.locate(session, "mailbox", token, reconcile=reconcile_burst)
+                    moved_to = store.moved_destination(token)
+                    if moved_to:
+                        return web.Response(status=302, headers={"Location": moved_to + request.path_qs})
+                    if target and target != mesh_public_url and token in store.mailbox_tokens():
+                        peer_has_burst = any(m.get("hash") == mesh.hash_for(token) for m in inventories)
+                        if not peer_has_burst:
+                            if await hand_over_burst(token, target, session):
+                                return web.Response(status=302, headers={"Location": target + request.path_qs})
         return await handler(request)
+
+    async def hand_over_burst(token: str, target: str, session) -> bool:
+        """Hand a local burst duplicate to its owner (merge + tombstone)."""
+        if token in moving:
+            return False
+        moving[token] = target
+        try:
+            state = store.export_mailbox(token)
+            if state is None:
+                store.clear_burst(token)
+                return False
+            state["epoch"] = store.epoch(token) + 1
+            try:
+                async with session.post(f"{target}/mesh/move", json=state, timeout=ClientTimeout(total=10), allow_redirects=False) as response:
+                    ok = response.status == 200
+            except Exception:
+                return False
+            if not ok:
+                return False
+            store.delete_mailbox(token)
+            store.mark_moved(token, target, state["epoch"])
+            store.clear_burst(token)
+            return True
+        finally:
+            moving.pop(token, None)
 
     def burst_inventory() -> list[dict]:
         # Only sha256 hashes + creation time + epoch + our public URL, so the
@@ -1194,6 +1243,7 @@ def build_app() -> web.Application:
             await push_state["session"].close()
 
     app = web.Application(client_max_size=max_bytes)
+    app["store"] = store
     app.middlewares.append(mesh_discovery)
     app.add_routes([web.get("/mesh/burst", mesh_burst), web.post("/mesh/burst", mesh_burst), web.post("/mesh/query", mesh_query), web.get("/healthz", health), web.get("/version", version), web.get("/settings", settings_endpoint), web.get("/", root), web.get("/rfc", rfc), web.get("/privacy", privacy), web.get("/doc", doc), web.get("/sample/{name}", sample), web.post("/mailboxes", new_mailbox), web.post("/mailboxes/{token}/move", move_mailbox), web.post("/mesh/move", mesh_move), web.post("/mailboxes/{token}/invite", create_invite), web.get("/invite/{slug}", get_invite), web.get("/invite/{slug}/qr", invite_qr), web.post("/notify", notify), web.get("/mailboxes/{token}/messages", pending), web.post("/mailboxes/{token}/consume", consume), web.post("/mailboxes/{token}/ack", ack), web.get("/mailboxes/{token}/wait", wait), web.get("/mailboxes/{token}/events", events), web.post("/mailboxes/{token}/subscriptions", add_subscription), web.get("/mailboxes/{token}/subscriptions", list_subscriptions), web.delete("/mailboxes/{token}/subscriptions/{sub_id}", remove_subscription), web.delete("/mailboxes/{token}/subscriptions", remove_subscriptions), web.get("/mailboxes/{token}/status", mailbox_status), web.get("/mailboxes/{token}/mode", get_mode), web.post("/mailboxes/{token}/mode", set_mode)])
     app.on_startup.append(on_startup)

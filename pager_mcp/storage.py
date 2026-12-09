@@ -285,6 +285,11 @@ class MailboxStore:
         else:
             self.burst[token] = created_at
 
+    def is_burst(self, token: str) -> bool:
+        if self.db:
+            return self.db.execute("SELECT 1 FROM burst_mailboxes WHERE token = ?", (token,)).fetchone() is not None
+        return token in self.burst
+
     def burst_inventory(self) -> list[dict]:
         """Only hashes + creation times, never the raw UUID or message content."""
         if self.db:

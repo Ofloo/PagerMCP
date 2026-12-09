@@ -123,14 +123,12 @@ class Mesh:
                 return peer_url
         return None
 
-    async def query(self, session: ClientSession, kind: str, value: str, reconcile=None) -> str | None:
-        """Ask the mesh WHO HAS <value>; return the owner's base URL.
-
-        Mailbox lookups carry a rotating hash (privacy); fingerprint lookups
-        carry the fingerprint itself (a public key id, public by design).
-        """
+    async def locate(self, session: ClientSession, kind: str, value: str, reconcile=None) -> tuple[str | None, list[dict]]:
+        """Ask the mesh WHO HAS <value>; return the owner's URL and the burst
+        inventories collected along the chain (so the caller can reconcile
+        duplicates that live behind a relay, not only on a direct peer)."""
         if not self.enabled:
-            return None
+            return None, []
         query_id = str(uuid.uuid4())
         self._seen(query_id)  # never process our own query when it comes back
         started = self.max_hops
@@ -144,9 +142,20 @@ class Mesh:
             body = {"time": now, "hash": self.hash_for(value, now), "query_id": query_id, "hops": self.max_hops, "started": started, "origin": self.public_url}
         if self.own_fingerprint:
             body["origin_fingerprint"] = self.own_fingerprint
-        return await self._ask_peers(session, body, exclude=None, reconcile=reconcile)
+        collected: list[dict] = []
+        instance = await self._ask_peers(session, body, exclude=None, reconcile=reconcile, collect=collected)
+        return instance, collected
 
-    async def _ask_peers(self, session: ClientSession, body: dict[str, Any], exclude: str | None, reconcile=None) -> str | None:
+    async def query(self, session: ClientSession, kind: str, value: str, reconcile=None) -> str | None:
+        """Ask the mesh WHO HAS <value>; return the owner's base URL.
+
+        Mailbox lookups carry a rotating hash (privacy); fingerprint lookups
+        carry the fingerprint itself (a public key id, public by design).
+        """
+        instance, _ = await self.locate(session, kind, value, reconcile=reconcile)
+        return instance
+
+    async def _ask_peers(self, session: ClientSession, body: dict[str, Any], exclude: str | None, reconcile=None, collect: list | None = None) -> str | None:
         for peer in self.peers:
             if peer == exclude or self.is_blacklisted(peer) or self.is_unhealthy(peer):
                 continue
@@ -159,6 +168,10 @@ class Mesh:
                         continue
                     data = await response.json()
                     self.clear_unhealthy(peer)
+                    if collect is not None and data.get("burst"):
+                        # Propagate the downstream inventory so the original
+                        # requester can reconcile duplicates behind a relay.
+                        collect.extend(data["burst"])
                     # Only a response that actually reports an owning instance may
                     # teach a fingerprint mapping. A not-found response must never
                     # map the fingerprint to the internal configured peer address.
@@ -210,10 +223,11 @@ class Mesh:
         if self._seen(query_id):
             return {"found": False, "seen": True}
         forwarded = {**body, "hops": hops - 1, "origin": self.public_url}
-        instance = await self._ask_peers(session, forwarded, exclude=origin, reconcile=reconcile)
+        collected: list[dict] = []
+        instance = await self._ask_peers(session, forwarded, exclude=origin, reconcile=reconcile, collect=collected)
         if not instance:
-            return {"found": False}
+            return {"found": False, "burst": collected} if collected else {"found": False}
         # Per-hop redirects: the requester is sent to ME (the next hop in the
         # chain), not directly to the final owner. When the client posts here, I
         # do my own lookup and redirect further, until it reaches the owner.
-        return {"found": True, "instance": self.public_url}
+        return {"found": True, "instance": self.public_url, "burst": collected} if collected else {"found": True, "instance": self.public_url}
