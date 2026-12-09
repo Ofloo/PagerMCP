@@ -1839,9 +1839,9 @@ async def test_mesh_hop_limit_is_enforced(monkeypatch):
         desync = await client.post("/mesh/query", json={**base, "query_id": str(uuid.uuid4()), "hops": 3, "started": 2})
         assert desync.status == 403  # remaining can never exceed started
         assert (await desync.json())["error"] == "hops not in sync"
-        # a peer with a different hop budget is out of sync with the mesh
+        # a peer with a different hop budget is clamped to ours (mixed budgets work)
         other_budget = await client.post("/mesh/query", json={**base, "query_id": str(uuid.uuid4()), "hops": 5, "started": 5})
-        assert other_budget.status == 403
+        assert other_budget.status == 200
         fine = await client.post("/mesh/query", json={**base, "query_id": str(uuid.uuid4()), "hops": 3, "started": 3})
         assert fine.status == 200
     finally:
