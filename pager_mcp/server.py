@@ -253,6 +253,9 @@ def build_app() -> web.Application:
     moving: dict[str, str] = {}
     # Last time we checked a burst mailbox with the peers (60s cooldown).
     burst_checked: dict[str, float] = {}
+    # Rate-limit repeated mesh lookups for the same unknown token / key.
+    lookup_checked: dict[str, float] = {}
+    fingerprint_checked: dict[str, float] = {}
     subscribers: dict[str, set[Subscriber]] = {}
     static_cache = {"Cache-Control": "max-age=3600"}
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -355,7 +358,8 @@ def build_app() -> web.Application:
                 session = push_state["session"]
                 ready = session is not None and not session.closed
                 if token not in store.mailbox_tokens():
-                    if ready:
+                    if ready and time.time() >= lookup_checked.get(token, 0):
+                        lookup_checked[token] = time.time() + 60
                         target = await mesh.query(session, "mailbox", token, reconcile=reconcile_burst)
                         if target:
                             return web.Response(status=302, headers={"Location": target + request.path_qs})
@@ -774,7 +778,8 @@ def build_app() -> web.Application:
                     if target:
                         return web.Response(status=302, headers={"Location": target + "/notify"})
                     session = push_state["session"]
-                    if session is not None and not session.closed:
+                    if session is not None and not session.closed and time.time() >= fingerprint_checked.get(key_id, 0):
+                        fingerprint_checked[key_id] = time.time() + 60
                         target = await mesh.query(session, "fingerprint", key_id)
                         if target:
                             return web.Response(status=302, headers={"Location": target + "/notify"})

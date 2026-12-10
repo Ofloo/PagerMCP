@@ -38,6 +38,7 @@ class Mesh:
         blacklist_seconds: int = 3600,
     ) -> None:
         self.peers = _split(peers)
+        self.peer_hosts = {self._peer_host(p) for p in self.peers}
         self.unhealthy: dict[str, float] = {}
         self.unhealthy_seconds = int(__import__('os').getenv('MESH_PEER_COOLDOWN_SECONDS', '60'))
         self.static_blacklist = set(_split(blacklist))
@@ -66,7 +67,15 @@ class Mesh:
         return hashlib.sha256(f"{value}:{period}".encode()).hexdigest()
 
     def _peer_host(self, peer: str) -> str:
-        return peer.split("://")[-1].split("/")[0]
+        # Strip scheme, path and port so a configured peer URL matches the
+        # source IP a request arrives from (behind NAT/proxies).
+        from urllib.parse import urlsplit
+        if "://" in peer:
+            return urlsplit(peer).hostname or ""
+        host = peer.split("/")[0]
+        if host.count(":") == 1:
+            host = host.split(":")[0]
+        return host
 
     def is_blacklisted(self, peer: str) -> bool:
         if peer in self.static_blacklist or self._peer_host(peer) in self.static_blacklist:
@@ -89,6 +98,11 @@ class Mesh:
         """Track per-peer query rates; abusive peers are blacklisted for a while."""
         if self.is_blacklisted(peer):
             return False
+        if self._peer_host(peer) in self.peer_hosts:
+            # A configured peer is trusted for rate limiting: many leaves behind
+            # one NAT share the source IP, so a single noisy client must not
+            # blacklist the whole branch.
+            return True
         now = time.time()
         times = [t for t in self.query_times.get(peer, []) if t > now - 60]
         times.append(now)

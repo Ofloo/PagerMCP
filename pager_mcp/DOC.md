@@ -188,7 +188,7 @@ client                instance B (unknown UUID)       instance A (owner)
 - Queries are forwarded with a hop limit and a query-id seen-set (no loops);
   a receiver clamps an incoming budget to its own `MESH_QUERY_HOPS` (mixed
   budgets work; no amplification), while `hops > started` or `hops <= 0` is
-  denied with `403`; a failing peer is skipped for `MESH_PEER_COOLDOWN_SECONDS`.
+  denied with `403`; a failing peer is skipped for `MESH_PEER_COOLDOWN_SECONDS`. Repeated lookups for the same token/key are rate-limited (60 s), and configured peers' hosts are exempt from the dynamic blacklist.
 - **Fingerprints are exchanged while peering**, so an encrypted P2P post with
   an unknown `key_id` gets a direct **302** to the peer owning that key.
 - Abusive peers are blacklisted (`PAGER_PEER_BLACKLIST`, plus a dynamic

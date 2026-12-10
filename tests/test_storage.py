@@ -2612,3 +2612,81 @@ async def test_burst_duplicate_hands_over_to_owned_owner(monkeypatch):
     finally:
         await a.close()
         await b.close()
+
+
+def test_configured_peer_host_is_not_blacklisted():
+    from pager_mcp.mesh import Mesh
+
+    mesh = Mesh("http://10.13.40.10:18094", "", "http://me", max_qpm=2)
+    # A configured peer's host (many leaves behind one NAT) is exempt.
+    for _ in range(5):
+        assert mesh.note_query("10.13.40.10") is True
+    assert not mesh.is_blacklisted("10.13.40.10")
+    # An unconfigured peer is still rate-limited.
+    assert mesh.note_query("10.9.9.9") is True
+    assert mesh.note_query("10.9.9.9") is True
+    assert mesh.note_query("10.9.9.9") is False
+    assert mesh.is_blacklisted("10.9.9.9")
+
+
+@pytest.mark.asyncio
+async def test_unknown_token_lookup_is_rate_limited(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    calls = {"n": 0}
+
+    async def mesh_query(_):
+        calls["n"] += 1
+        return web.json_response({"found": False})
+
+    peer = web.Application()
+    peer.router.add_post("/mesh/query", mesh_query)
+    peer_client = TestClient(TestServer(peer, host="127.0.0.1", port=18920))
+    await peer_client.start_server()
+    try:
+        monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:18920")
+        monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18921")
+        client = TestClient(TestServer(build_app(), host="127.0.0.1", port=18921))
+        await client.start_server()
+        try:
+            token = str(uuid.uuid4())
+            # The move endpoint does not create the mailbox, so both requests hit
+            # the unknown-token path; the second must not query again.
+            for _ in range(2):
+                r = await client.post(f"/mailboxes/{token}/move", json={"to": "http://127.0.0.1:9"})
+                assert r.status == 404, r.status
+            assert calls["n"] == 1, calls["n"]
+        finally:
+            await client.close()
+    finally:
+        await peer_client.close()
+
+
+@requires_gpg
+@pytest.mark.asyncio
+async def test_p2p_unknown_key_lookup_is_rate_limited(monkeypatch, tmp_path):
+    calls = {"n": 0}
+
+    async def mesh_query(_):
+        calls["n"] += 1
+        return web.json_response({"found": False})
+
+    peer = web.Application()
+    peer.router.add_post("/mesh/query", mesh_query)
+    peer_client = TestClient(TestServer(peer, host="127.0.0.1", port=18922))
+    await peer_client.start_server()
+    try:
+        monkeypatch.setenv("DATA_DIR", str(tmp_path))
+        monkeypatch.setenv("PAGER_PEERS", "http://127.0.0.1:18922")
+        monkeypatch.setenv("PAGER_PUBLIC_URL", "http://127.0.0.1:18923")
+        client = TestClient(TestServer(build_app(), host="127.0.0.1", port=18923))
+        await client.start_server()
+        try:
+            # The same unknown key_id is looked up once, then rate-limited.
+            for _ in range(2):
+                r = await client.post("/notify", json={"p2p": True, "mailbox_encrypted": "x", "key_id": "DEADBEEF"})
+                assert r.status == 400, r.status
+            assert calls["n"] == 1, calls["n"]
+        finally:
+            await client.close()
+    finally:
+        await peer_client.close()
