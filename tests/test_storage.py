@@ -2569,6 +2569,7 @@ async def test_burst_inventory_propagates_through_relay(monkeypatch):
         assert r.status == 302, r.status
         assert r.headers["Location"].startswith("http://127.0.0.1:18912")
         assert not a_app["store"].is_burst(token)
+        assert not a_app["store"].has_mailbox(token)
         assert a_app["store"].moved_destination(token) == "http://127.0.0.1:18912"
         messages = [p.payload.get("message") for p in c_app["store"].pending(token)]
         assert "from A" in messages and "from C" in messages
@@ -2607,6 +2608,7 @@ async def test_burst_duplicate_hands_over_to_owned_owner(monkeypatch):
         assert r.status == 302, r.status
         assert r.headers["Location"].startswith("http://127.0.0.1:18914")
         assert not a_app["store"].is_burst(token)
+        assert not a_app["store"].has_mailbox(token)
         messages = [p.payload.get("message") for p in b_app["store"].pending(token)]
         assert "from A" in messages and "from B" in messages
     finally:

@@ -440,6 +440,11 @@ def build_app() -> web.Application:
                     try:
                         async with session.post(f"{record.get('instance')}/mesh/move", json=state, timeout=ClientTimeout(total=10), allow_redirects=False) as resp:
                             if resp.status == 200:
+                                # Remove the local copy: a leftover mailbox row
+                                # would make /mesh/query report us as an owner
+                                # (without burst inventory) and trigger a bogus
+                                # second handover further down the chain.
+                                store.delete_mailbox(token)
                                 store.mark_moved(token, record.get("instance"))
                                 store.clear_burst(token)
                     except Exception:
