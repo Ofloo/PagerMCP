@@ -1427,11 +1427,22 @@ def test_pager_sh_session_file_must_contain_uuid(tmp_path):
     good.write_text("550e8400-e29b-41d4-a716-446655440000\n")
     bad = tmp_path / "bad"
     bad.write_text("not-a-uuid\n")
-    extract = 'eval "$(sed -n \'/^UUID_PATTERN=/p;/^resolve_uuid()/,/^}/p\' sample/pager.sh)"; SESSION="$1"; resolve_uuid'
+    wrong_len = tmp_path / "wrong-len"
+    wrong_len.write_text("8f4812af-ffe1-484f-b73f-314a3e01b0063\n")  # 37 chars
+    extract = (
+        "eval \"$(sed -n '/^UUID_PATTERN=/p;/^UUID_ERROR=/p;"
+        "/^is_uuid()/,/^}/p;/^looks_like_uuid()/,/^}/p;"
+        "/^uuid_shape_error()/,/^}/p;/^resolve_uuid()/,/^}/p' sample/pager.sh)\"; "
+        "SESSION=\"$1\"; resolve_uuid && exit 0; echo \"$UUID_ERROR\"; exit 1"
+    )
     ok = subprocess.run(["sh", "-c", extract, "sh", str(good)])
     assert ok.returncode == 0
-    bad_result = subprocess.run(["sh", "-c", extract, "sh", str(bad)])
+    bad_result = subprocess.run(["sh", "-c", extract, "sh", str(bad)], capture_output=True, text=True)
     assert bad_result.returncode != 0
+    assert "invalid UUID" in bad_result.stdout
+    wrong_result = subprocess.run(["sh", "-c", extract, "sh", str(wrong_len)], capture_output=True, text=True)
+    assert wrong_result.returncode != 0
+    assert "got 37 characters, expected 36" in wrong_result.stdout
 
 
 @pytest.mark.asyncio
