@@ -29,7 +29,9 @@
 #   --notify               send one notification immediately (message from stdin/--message)
 #   --timer <sec>          wait this many seconds before sending (your own alarm
 #                          clock; combine with --notify, and with --fork to detach)
-#   --session <uuid|file>  mailbox UUID or path to a session file (default: ./.pager_session)
+#   --session <uuid|file>  mailbox UUID (36 chars: 8-4-4-4-12 hex) or path to a
+#                          session file (default: ./.pager_session); a malformed
+#                          UUID is rejected with its length
 #   --message <msg>        message to send (default: "process done")
 #   --job-id <id>          JOB_ID (default: the pid or "notify")
 #   --project <name>       PROJECT field (optional; omit when not set)
@@ -95,26 +97,59 @@ send_page() {
 }
 
 UUID_PATTERN="^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+UUID_ERROR=""
+
+is_uuid() {
+    printf '%s\n' "$1" | grep -Eq "$UUID_PATTERN"
+}
+
+# Only hex digits and dashes: someone typing a UUID (wrong length/grouping)
+# rather than a path to a session file.
+looks_like_uuid() {
+    [ -n "$1" ] || return 1
+    [ -z "$(printf '%s' "$1" | tr -d '0-9a-fA-F-')" ]
+}
+
+uuid_shape_error() {
+    # $1 = value, $2 = optional source label
+    if [ -n "${2:-}" ]; then
+        UUID_ERROR="invalid UUID in $2: $1 (got ${#1} characters, expected 36: 8-4-4-4-12 hex)"
+    else
+        UUID_ERROR="invalid UUID: $1 (got ${#1} characters, expected 36: 8-4-4-4-12 hex)"
+    fi
+}
 
 # Resolve UUID from --session or ./.pager_session. Returns 1 when unresolved.
 resolve_uuid() {
+    source=""
     if [ -n "$SESSION" ]; then
-        if echo "$SESSION" | grep -Eq "$UUID_PATTERN"; then
+        if is_uuid "$SESSION"; then
             UUID="$SESSION"
         elif [ -f "$SESSION" ]; then
-            UUID=$(tr -d '\n' < "$SESSION")
+            source="$SESSION"
+            UUID=$(tr -d '\n\r' < "$SESSION")
         else
+            if looks_like_uuid "$SESSION"; then
+                uuid_shape_error "$SESSION"
+            else
+                UUID_ERROR="session not found: $SESSION (expected a UUID or a file)"
+            fi
             return 1
         fi
     elif [ -f ".pager_session" ]; then
-        UUID=$(tr -d '\n' < ".pager_session")
+        source=".pager_session"
+        UUID=$(tr -d '\n\r' < ".pager_session")
     else
+        UUID_ERROR="no --session given and ./.pager_session not found"
         return 1
     fi
-    [ -n "$UUID" ] || return 1
+    [ -n "$UUID" ] || { uuid_shape_error "" "$source"; return 1; }
     # Whatever the source (flag, --session file or .pager_session), the result
     # must actually be a UUID; a corrupt session file is an error, not a token.
-    echo "$UUID" | grep -Eq "$UUID_PATTERN" || return 1
+    if ! is_uuid "$UUID"; then
+        uuid_shape_error "$UUID" "$source"
+        return 1
+    fi
     return 0
 }
 
@@ -205,11 +240,7 @@ while [ $# -gt 0 ]; do
 done
 
 if ! resolve_uuid; then
-    if [ -n "$SESSION" ]; then
-        echo "session not found: $SESSION (expected a UUID or a file)" >&2
-    else
-        echo "no --session given and ./.pager_session not found" >&2
-    fi
+    echo "${UUID_ERROR:-session not found: $SESSION (expected a UUID or a file)}" >&2
     exit 1
 fi
 
