@@ -14,8 +14,9 @@ push=0
 for arg in "$@"; do [ "$arg" = "--push" ] && push=1; done
 
 image="localhost/pagermcp:${version}"
-dns="${PAGER_BUILD_DNS:-10.13.40.1}"
-buildah bud --no-hosts --squash --dns "${dns}" \
+# RUN steps need the host network: the default private net cannot reach the
+# DNS resolver (the host resolves via unbound on 127.0.0.1).
+buildah bud --no-hosts --squash --network host \
     --build-arg "PAGER_VERSION=${version}" \
     --build-arg "PAGER_BUILD=${build}" \
     -t "${image}" -f "${here}/Containerfile" "${here}"

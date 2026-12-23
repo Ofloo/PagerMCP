@@ -21,8 +21,9 @@ pkg install -y buildah podman skopeo ocijail
 The Containerfile installs the runtime dependencies with `pkg` and fetches the
 application source from the GitHub tag `v<version>`.
 
-`pkg` inside the build needs a working resolver; buildah is given
-`--dns 10.13.40.1` by default (override with `PAGER_BUILD_DNS=<ip>`).
+`pkg` inside the build needs a working resolver: the build uses `--network host`
+so `RUN` steps share the host's network/DNS (the default private network cannot
+reach the resolver).
 
 ## Test
 
