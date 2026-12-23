@@ -1,0 +1,11 @@
+#!/bin/sh
+if [ -f /usr/local/etc/pagermcp.conf ]; then
+    set -a
+    . /usr/local/etc/pagermcp.conf
+    set +a
+fi
+: "${MODE:=server}"; : "${PORT:=8080}"; : "${DATA_DIR:=/data}"
+export MODE PORT DATA_DIR HOST=0.0.0.0 PYTHONPATH=/usr/local/lib/pagermcp
+export HOSTNAME="$(hostname)"
+cd /usr/local/lib/pagermcp || exit 1
+exec /usr/local/bin/python3.12 -m pager_mcp.server

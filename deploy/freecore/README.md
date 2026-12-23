@@ -1,0 +1,47 @@
+# PagerMCP on FreeCORE (FreeBSD-native OCI image)
+
+Builds a **FreeBSD-native** OCI image (os `freebsd`, arch `amd64`) with
+[buildah](https://buildah.io/) from the official
+`ghcr.io/freebsd/freebsd-runtime:15.1` base image, so it can be imported into
+FreeCORE (or run with podman + ocijail) without a Linux VM.
+
+## Prerequisites (on a FreeBSD host)
+
+```sh
+pkg install -y buildah podman skopeo ocijail
+```
+
+## Build
+
+```sh
+./deploy/freecore/build.sh            # version from pager_mcp/__init__.py, build 0
+./deploy/freecore/build.sh 0.18.3 0   # explicit version + build number
+```
+
+The Containerfile installs the runtime dependencies with `pkg` and fetches the
+application source from the GitHub tag `v<version>`.
+
+## Test
+
+```sh
+podman run --rm -p 18099:8080 localhost/pagermcp:0.18.3
+curl -s http://127.0.0.1:18099/version
+```
+
+## Push and import in FreeCORE
+
+```sh
+buildah login docker.io -u ofloo
+./deploy/freecore/build.sh 0.18.3 0 --push
+```
+
+Then in FreeCORE → **Import image**:
+
+- **Image reference**: `docker.io/ofloo/pagermcp-freebsd:0.18.3`
+- **Operating system**: `FreeBSD native`
+- **Container port**: `8080` (host port e.g. `8080`)
+- **Restart policy**: `Always`
+
+Mount a volume on `/data` (the SQLite database, GPG keyring and access log live
+there). The server runs as root, fixes `/data` ownership and drops to
+`PAGER_UID`/`PAGER_GID` (default `nobody`).

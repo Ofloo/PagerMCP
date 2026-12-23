@@ -1,0 +1,28 @@
+# PagerMCP, FreeBSD-native OCI image (for FreeCORE / podman + ocijail).
+# Built with buildah from the official FreeBSD runtime base image.
+FROM ghcr.io/freebsd/freebsd-runtime:15.1
+
+ARG PAGER_VERSION=0.18.3
+ARG PAGER_BUILD=0
+ENV MODE=server PORT=8080 DATA_DIR=/data PAGERMCP_BUILD=${PAGER_BUILD}
+
+RUN env ASSUME_ALWAYS_YES=yes pkg install -y \
+        python312 py312-aiohttp py312-markdown py312-cryptography \
+        py312-sqlite3 gnupg py312-qrcode \
+    && pkg clean -y
+
+RUN fetch -q -o /tmp/pagermcp.tgz "https://github.com/Ofloo/PagerMCP/archive/refs/tags/v${PAGER_VERSION}.tar.gz" \
+    && tar -xzf /tmp/pagermcp.tgz -C /tmp \
+    && mkdir -p /usr/local/lib/pagermcp \
+    && cp -R "/tmp/PagerMCP-${PAGER_VERSION}/pager_mcp" /usr/local/lib/pagermcp/ \
+    && cp "/tmp/PagerMCP-${PAGER_VERSION}/README.md" "/tmp/PagerMCP-${PAGER_VERSION}/RFC-0001-pager-protocol.md" /usr/local/lib/pagermcp/ \
+    && cp -R "/tmp/PagerMCP-${PAGER_VERSION}/sample" /usr/local/lib/pagermcp/ \
+    && rm -rf /tmp/pagermcp.tgz "/tmp/PagerMCP-${PAGER_VERSION}"
+
+COPY pagermcp /usr/local/bin/pagermcp
+COPY pagermcp.conf /usr/local/etc/pagermcp.conf
+RUN chmod 755 /usr/local/bin/pagermcp && mkdir -p /data
+
+EXPOSE 8080
+VOLUME /data
+CMD ["/usr/local/bin/pagermcp"]
