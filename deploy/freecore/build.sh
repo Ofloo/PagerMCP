@@ -14,7 +14,8 @@ push=0
 for arg in "$@"; do [ "$arg" = "--push" ] && push=1; done
 
 image="localhost/pagermcp:${version}"
-buildah bud --no-hosts --squash \
+dns="${PAGER_BUILD_DNS:-10.13.40.1}"
+buildah bud --no-hosts --squash --dns "${dns}" \
     --build-arg "PAGER_VERSION=${version}" \
     --build-arg "PAGER_BUILD=${build}" \
     -t "${image}" -f "${here}/Containerfile" "${here}"
