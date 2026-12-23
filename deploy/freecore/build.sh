@@ -23,7 +23,8 @@ buildah bud --no-hosts --squash --network host \
 echo "built ${image}"
 
 if [ "${push}" = "1" ]; then
-    buildah push "${image}" "docker://docker.io/ofloo/pagermcp-freebsd:${version}"
-    buildah push "${image}" "docker://docker.io/ofloo/pagermcp-freebsd:latest"
+    authfile="${PAGER_PUSH_AUTHFILE:-/root/.docker/config.json}"
+    buildah push --authfile "${authfile}" "${image}" "docker://docker.io/ofloo/pagermcp-freebsd:${version}"
+    buildah push --authfile "${authfile}" "${image}" "docker://docker.io/ofloo/pagermcp-freebsd:latest"
     echo "pushed docker.io/ofloo/pagermcp-freebsd:${version} (+ latest)"
 fi

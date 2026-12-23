@@ -35,9 +35,12 @@ curl -s http://127.0.0.1:18099/version
 ## Push and import in FreeCORE
 
 ```sh
-buildah login docker.io -u ofloo
 ./deploy/freecore/build.sh 0.18.3 0 --push
 ```
+
+The push uses `/root/.docker/config.json` (Docker Hub auth; override with
+`PAGER_PUSH_AUTHFILE`). `buildah login docker.io -u ofloo` writes a
+`/root/.config/containers/auth.json` instead — pass that path if you use it.
 
 Then in FreeCORE → **Import image**:
 
