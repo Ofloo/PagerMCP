@@ -15,7 +15,7 @@ pkg install -y buildah podman skopeo ocijail
 
 ```sh
 ./deploy/freecore/build.sh            # version from pager_mcp/__init__.py, build 0
-./deploy/freecore/build.sh 0.18.3 0   # explicit version + build number
+./deploy/freecore/build.sh 0.18.4 0   # explicit version + build number
 ```
 
 The Containerfile installs the runtime dependencies with `pkg` and fetches the
@@ -28,14 +28,14 @@ reach the resolver).
 ## Test
 
 ```sh
-podman run --rm -p 18099:8080 localhost/pagermcp:0.18.3
+podman run --rm -p 18099:8080 localhost/pagermcp:0.18.4
 curl -s http://127.0.0.1:18099/version
 ```
 
 ## Push and import in FreeCORE
 
 ```sh
-./deploy/freecore/build.sh 0.18.3 0 --push
+./deploy/freecore/build.sh 0.18.4 0 --push
 ```
 
 The push uses `/root/.docker/config.json` (Docker Hub auth; override with
@@ -44,7 +44,7 @@ The push uses `/root/.docker/config.json` (Docker Hub auth; override with
 
 Then in FreeCORE → **Import image**:
 
-- **Image reference**: `docker.io/ofloo/pagermcp-freebsd:0.18.3`
+- **Image reference**: `docker.io/ofloo/pagermcp-freebsd:0.18.4`
 - **Operating system**: `FreeBSD native`
 - **Container port**: `8080` (host port e.g. `8080`)
 - **Restart policy**: `Always`
