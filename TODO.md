@@ -1,5 +1,96 @@
 # TODO
 
+## Client: chat-extensie in de Docker-container (PagerAPP-chat, GPG, QR, tweede OpenCode-interface)
+
+**Status: OPEN (ontwerp/planning).** De bestaande pager blijft ongewijzigd
+(`plugins/pager.js`, `pager_mcp/client.py`/`wait_for_event`, `pager.sh`). De
+chat-extensie wordt **in de PagerMCP Docker-container geïntegreerd**: dezelfde
+image (gnupg zit er al in) krijgt de chatmodule, een client-keyring op een
+persistent volume en de interface naar OpenCode, zodat je vanuit **PagerAPP**
+een **versleuteld chat-control-center** hebt naar de OpenCode-agent: PagerAPP
+chat E2E met GPG, de container ontsleutelt en geeft door aan OpenCode, en de
+antwoorden gaan versleuteld terug. Scope: alleen de chatlaag (RFC-PagerAPP §5
+contacten/QR/berichten, §7 read receipts, §8 encryptie) — geen pager-semantiek,
+geen P2P-transport (`p2p-protocol.md`), geen server-/mesh-wijzigingen.
+
+### Eisen
+- **In de Docker-container**: chatmodule in de image (zelfde release-keten:
+  Docker/Bastille/Pot/FreeCORE); GPG-keyring op een persistent volume zodat
+  de identiteit een container-recreate overleeft; `gnupg` is al aanwezig.
+- **Contacten = aparte kanaal-mailboxen** (RFC-PagerAPP §5): nooit de
+  privé-mailbox delen. Een chat-invite maakt twee mailboxen: `u1` = de
+  ontvangst-mailbox van de agent voor dit contact, `u2` = de mailbox van de
+  gebruiker (door de server gemaakt bij `chat: true`). De agent **stuurt naar
+  `u2`** en **ontvangt op `u1`**; in PagerAPP is `contact.uuid = u1` en
+  "your address" = `u2`. `senderId`/`mySenderId` per kanaal; chatvelden
+  `status: 10`, `from`, `from_name`, `mid`, `read`, `pub`, `enc`, `sig`;
+  alleen de ontvanger ackt; read receipts; berichten groeperen per `from` op
+  `created_at`. Contacten zijn `PERSON` (chat).
+- **GPG voor conversaties** (RFC-PagerAPP §8): client-keyring (signing primary
+  + encryption subkey, 6–12 maanden); `pub` op het eerste bericht en bij
+  rotatie; daarna de body als `enc` (versleuteld én gesigneerd); **extend**
+  (zelfde fingerprint) vs **renew** (5-staps gejournaalde flow: generate →
+  announce naar alle contacten → final sweep → re-encrypt → discard);
+  onleesbaar bericht → duidelijke melding + automatisch "your message could
+  not be read" met eigen `pub`; key-change tonen (fingerprint), nooit stil
+  accepteren.
+- **Linken vanuit OpenCode** (hoofdroute): een chat-tool (`chat_invite` /
+  `chat_link`) maakt een verse kanaal-mailbox `u1` + `POST /mailboxes/{u1}/invite`
+  met `chat: true`, `n=<naam>`, `i=<per-kanaal senderId>`, en geeft terug: de
+  **drie-woordcode** (slug, bijv. `lively-fox-frost`), de invite-URL
+  (`https://<server>/invite/<slug>`), de `pagerapp://contact?u1=…&u2=…&s=…&n=…&i=…`
+  URI en de QR-URL. De agent toont in de OpenCode-chat de drie woorden + de
+  link (en optioneel een QR in de terminal via `qrencode`/`qrcode`). De
+  gebruiker voegt de agent toe in PagerAPP via **"Add invite words"** (de drie
+  woorden) of door de link te plakken (of de QR te scannen). PagerAPP-kant
+  ongewijzigd. De QR is optioneel; de drie-woordcode + link zijn de primaire
+  koppeling.
+- **Tweede interface naar OpenCode**: naast de pager-interface (plugin +
+  `wait_for_event`) een chat-interface in de container (MCP-tools en/of een
+  plugin-route) om chatberichten te lezen/beantwoorden, contacten en invites
+  te beheren (`chat_invite`, `chat_contacts`, `chat_read`, `chat_send`, …);
+  de agent antwoordt vanuit OpenCode versleuteld terug.
+- **Chat-control-center in PagerAPP**: de gebruiker chat/stuurt opdrachten
+  vanaf de telefoon naar de agent (geen pager-pagina's), E2E versleuteld; de
+  container is het GPG-eindpunt en de brug naar de OpenCode-sessie.
+- **Geen server-/protocolwijzigingen**: de server blijft een dumb relay.
+
+### Buiten scope
+- **Pager-kant**: page-statusmodel (0–9, 11–99), `prio`/urgency, chat-levels,
+  ACK-rapporten (`ack_uuid`, `acknowledged_by`, `in_reply_to`), `pager.sh`/
+  notificatie-aflevering, de bestaande `wait_for_event`-MCP-tool.
+- **PagerAPP P2P-transport** (`p2p-protocol.md`: BLE/Wi-Fi/LoRa, envelopes,
+  route-hashes, gateway).
+- **Server/mesh**: geen wijzigingen (ook `mailbox_encrypted` niet).
+- **PagerAPP zelf**: ongewijzigd (spreekt het chatprotocol al).
+
+### Stappen (voorstel)
+1. Chatmodule (`pager_mcp/chat`): contacten/kanaal-mailboxen (`u1`/`u2`),
+   `senderId`s, chat send/receive/ack, read receipts, dedupe (`mid`),
+   history/persistentie.
+2. GPG-module: client-keyring (genereren, extend/renew, sign/verify,
+   encrypt/decrypt), keyring-opslag op het container-volume.
+3. Invite/QR: `chat_invite` (drie-woordcode + URL + URI + QR), payload
+   encode/decode, import.
+4. Container-integratie: MCP-tools/interface + keyring-volume + env/Dockerfile;
+   dezelfde image voor server- en clientmodus (chat actief in clientmodus of
+   via env-vlag).
+5. Tests: unit (GPG, QR, chat), interop met de PagerAPP-agent, container-E2E
+   tegen de relay(s); docs (README/RFC client-sectie, deploy-docs).
+
+### Open vragen
+- Vorm van de tweede OpenCode-interface: MCP-tools in clientmodus (naast
+  `wait_for_event`), plugin-route of beide? Hoe komt een binnengekomen chat
+  bij OpenCode: via de plugin of via een blokkerende chat-tool?
+- Keyring-volume: `DATA_DIR` of apart key-volume; per project of per
+  container; passphrase of niet (agents zijn non-interactief)?
+- Naam/identiteit: één agent-identiteit per container/project (naam in
+  PagerAPP) of meerdere contacten?
+- v1-scope: read receipts + quotes (`reply_to`/`reply_preview`) + history
+  meenemen, of eerst kern (berichten + GPG + drie-woord-invite)?
+- Afstemmen met de PagerAPP-agent: exacte contact-QR-parameters (`u1`/`u2`),
+  `pub`/`enc`-formaat en renewal-berichten.
+
 ## Split-brain / burst reconciliation (v0.17.0)
 
 **Status: GEÏMPLEMENTEERD in v0.17.0.** Een mailbox die ontstaat terwijl een
