@@ -53,6 +53,15 @@ pass in proto tcp from any to 10.13.40.203 port 8080 flags S/SA keep state
 pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf
 ```
 
+## Autostart at boot
+
+```sh
+sysrc pot_enable=YES
+pot set-attr -p pagerpot -A start-at-boot -V YES
+```
+
+Without these the pot stays stopped after a host reboot.
+
 ## Configuration
 
 The bootstrap writes `/usr/local/etc/pagermcp.conf` inside the pot with the same

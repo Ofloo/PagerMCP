@@ -60,6 +60,9 @@ Pass `PAGER_NAMESERVER` when the host's `/etc/resolv.conf` uses `127.0.0.1`
 (a loopback resolver the jail cannot use); otherwise `pkg`/`fetch` fail with DNS
 errors.
 
+The jail must have **Boot** enabled so it starts with the host (`bastille list`
+shows `Boot on`; `bastille enable pager` sets it if needed).
+
 Override the version or port:
 
 ```bash
