@@ -39,8 +39,13 @@ curl -s http://127.0.0.1:18099/version
 ```
 
 The push uses `/root/.docker/config.json` (Docker Hub auth; override with
-`PAGER_PUSH_AUTHFILE`). `buildah login docker.io -u ofloo` writes a
-`/root/.config/containers/auth.json` instead — pass that path if you use it.
+`PAGER_PUSH_AUTHFILE`). Use a config containing **only** the PAT entry
+(`auths: {"https://index.docker.io/v1/": {"auth": "..."}}`, e.g.
+/root/.docker/pager-auth.json): a Docker config copied from a desktop with
+extra `access-token`/`refresh-token` entries can make the second push
+(`:latest`) fail with `401 incorrect username or password` even though the
+first one succeeded. `buildah login docker.io -u ofloo` writes a
+/root/.config/containers/auth.json instead — pass that path if you use it.
 
 Then in FreeCORE → **Import image**:
 
