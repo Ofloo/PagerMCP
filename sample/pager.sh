@@ -20,10 +20,26 @@
 #   4) Send an immediate notification (no command):
 #        echo "i'm done" | pager.sh --notify --job-id myjob
 #        pager.sh --notify --message "i'm done"
+#   5) Run a command on a remote host over ssh and encrypt the result:
+#        pager.sh --fork --ssh-host hostname --ssh-user root \
+#                 --run "df -h /" --gpg recipient.asc --job-id disk --message "disk"
 #
 # Options:
 #   --pid <PID>            existing PID to watch
 #   --run <command>        shell command to run (foreground) and report on
+#   --ssh-host <host>      run --run over ssh on this host (name, IP or ssh
+#                          config alias); the command is passed as one argument
+#                          so no nested quoting is needed
+#   --ssh-user <user>      ssh login user (-l)
+#   --ssh-key <file>       ssh identity file (-i)
+#   --ssh-port <n>         ssh port (-p)
+#   --ssh-opt <opt>        extra ssh -o option (repeatable; BatchMode=yes default)
+#   --gpg <key>            encrypt the page body (message + output) to a public
+#                          key and send it as "enc" (PagerAPP chat convention):
+#                          inline armored key, a key-file path, or a key-id in
+#                          the local keyring. Without --gpg the page stays
+#                          plaintext. Needs only the gpg binary and the public
+#                          key; no key material is needed on a remote host.
 #   --fork                 run in the background and return immediately;
 #                          the notification is sent when the job finishes
 #   --notify               send one notification immediately (message from stdin/--message)
@@ -60,6 +76,7 @@ SESSION=""; UUID=""; NOTIFIED=0; EXIT_REASON=""; DRY_RUN_SET=0; HELP=0
 PID=""; RUN=""; MESSAGE=""; JOB_ID=""; PROJECT=""
 SUCCESS_STATUS="success"; FAIL_STATUS="failed"; SUCCESS_CMD=""
 LOG=""; INTERVAL=10; TAIL=10; VERBOSE=0; NOTIFY=0; DRY_RUN=""
+GPG_KEY=""; SSH_HOST=""; SSH_USER=""; SSH_KEY=""; SSH_PORT=""; SSH_OPTS=""
 
 json_escape() {
     # JSON allows no raw control characters: tab becomes a space, CR and other
@@ -67,20 +84,100 @@ json_escape() {
     printf '%s' "$1" | tr -d '\000-\010\013\014\015\016-\037' | tr '\011' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '
 }
 
+json_escape_nl() {
+    # Like json_escape, but keeps newlines as \n escapes (armored PGP blocks).
+    printf '%s' "$1" | tr -d '\000-\010\013\014\015\016-\037' | tr '\011' ' ' \
+        | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' \
+        | awk 'BEGIN { ORS="" } { if (NR > 1) printf "\\n"; printf "%s", $0 }'
+}
+
+# Encrypt $1 (plaintext) to the public key in $2 (inline armored key, a key file,
+# or a key-id in the local keyring). Prints the armored ciphertext to stdout and
+# returns non-zero with a message on stderr on failure. No secret key is needed.
+gpg_encrypt() {
+    plaintext="$1"; key="$2"
+    if ! command -v gpg >/dev/null 2>&1; then
+        echo "pager.sh: --gpg requires the gpg binary" >&2
+        return 1
+    fi
+    home=""
+    recipient="$key"
+    case "$key" in
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----"*)
+            home=$(mktemp -d 2>/dev/null) || { echo "pager.sh: cannot create a temp GNUPGHOME" >&2; return 1; }
+            chmod 700 "$home" 2>/dev/null || true
+            if ! printf '%s\n' "$key" | gpg --homedir "$home" --batch --import >/dev/null 2>&1; then
+                echo "pager.sh: invalid public key given to --gpg" >&2
+                rm -rf "$home"
+                return 1
+            fi
+            ;;
+        *)
+            if [ -f "$key" ]; then
+                home=$(mktemp -d 2>/dev/null) || { echo "pager.sh: cannot create a temp GNUPGHOME" >&2; return 1; }
+                chmod 700 "$home" 2>/dev/null || true
+                if ! gpg --homedir "$home" --batch --import "$key" >/dev/null 2>&1; then
+                    echo "pager.sh: cannot import public key from $key" >&2
+                    rm -rf "$home"
+                    return 1
+                fi
+            fi
+            ;;
+    esac
+    if [ -n "$home" ]; then
+        recipient=$(gpg --homedir "$home" --batch --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "pub" { print $5; exit }')
+        if [ -z "$recipient" ]; then
+            echo "pager.sh: no usable public key in $key" >&2
+            rm -rf "$home"
+            return 1
+        fi
+        out=$(printf '%s' "$plaintext" | gpg --homedir "$home" --batch --yes --armor --encrypt --trust-model always --recipient "$recipient" 2>/dev/null)
+        rc=$?
+        if command -v gpgconf >/dev/null 2>&1; then
+            gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || true
+        fi
+        rm -rf "$home"
+    else
+        out=$(printf '%s' "$plaintext" | gpg --batch --yes --armor --encrypt --trust-model always --recipient "$recipient" 2>/dev/null)
+        rc=$?
+    fi
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        echo "pager.sh: gpg encryption failed for key $key" >&2
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
 build_payload() {
     status="$1"; msg="$2"; logs="$3"; exit_code="$4"
     project_field=""
     [ -n "$PROJECT" ] && project_field="\"PROJECT\":$(printf '"%s"' "$(json_escape "$PROJECT")"),"
-    cat <<JSON
+    if [ -n "$GPG_KEY" ]; then
+        # PagerAPP chat convention: only the body (message + captured output) is
+        # encrypted as "enc"; the JSON metadata (PROJECT, JOB_ID, status, exit
+        # code) stays readable, exactly like status/from/mid in a chat message.
+        body="$msg"
+        if [ -n "$logs" ]; then
+            if [ -n "$body" ]; then body="$body
+$logs"; else body="$logs"; fi
+        fi
+        enc=$(gpg_encrypt "$body" "$GPG_KEY") || return 1
+        cat <<JSON
+{${project_field}"JOB_ID":"$(json_escape "$JOB_ID")","status":"$(json_escape "$status")","exit_code":$exit_code,"enc":"$(json_escape_nl "$enc")"}
+JSON
+    else
+        cat <<JSON
 {${project_field}"JOB_ID":"$(json_escape "$JOB_ID")","status":"$(json_escape "$status")","message":"$(json_escape "$msg")","exit_code":$exit_code,"logs":"$(json_escape "$logs")"}
 JSON
+    fi
 }
 
 # Low-level send. Returns curl's status; used by send_page and emergency_page.
 post_page() {
-    payload=$(build_payload "$@")
+    payload=$(build_payload "$@") || return 1
+    [ -n "$payload" ] || return 1
     if [ "$VERBOSE" -eq 1 ]; then
-        echo "$payload"
+        printf '%s\n' "$payload"
     fi
     curl -fsS --max-time 10 -H "Authorization: Bearer ${UUID}" \
         -H "Content-Type: application/json" \
@@ -218,6 +315,13 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --pid)            PID="$2"; shift 2 ;;
         --run)            RUN="$2"; shift 2 ;;
+        --ssh-host)       SSH_HOST="$2"; shift 2 ;;
+        --ssh-user)       SSH_USER="$2"; shift 2 ;;
+        --ssh-key)        SSH_KEY="$2"; shift 2 ;;
+        --ssh-port)       SSH_PORT="$2"; shift 2 ;;
+        --ssh-opt)        if [ -n "$SSH_OPTS" ]; then SSH_OPTS="$SSH_OPTS
+$2"; else SSH_OPTS="$2"; fi; shift 2 ;;
+        --gpg)            GPG_KEY="$2"; shift 2 ;;
         --fork)           FORK=1; shift ;;
         --timer|--delay|--alarmclock) TIMER="$2"; shift 2 ;;
         --notify)         NOTIFY=1; shift ;;
@@ -238,6 +342,27 @@ while [ $# -gt 0 ]; do
         *) EXIT_REASON="pager.sh: unknown argument: $1"; echo "$EXIT_REASON" >&2; exit 1 ;;
     esac
 done
+
+# SSH/GPG option validation.
+if [ -z "$SSH_HOST" ]; then
+    if [ -n "$SSH_USER$SSH_KEY$SSH_PORT$SSH_OPTS" ]; then
+        echo "pager.sh: --ssh-user/--ssh-key/--ssh-port/--ssh-opt require --ssh-host" >&2
+        exit 1
+    fi
+fi
+if [ -n "$SSH_HOST" ] && [ -n "$PID" ]; then
+    echo "pager.sh: --ssh-host cannot be combined with --pid" >&2
+    exit 1
+fi
+if [ -n "$SSH_HOST" ] && [ "$NOTIFY" -eq 1 ]; then
+    echo "pager.sh: --ssh-host requires --run (or a command on stdin), not --notify" >&2
+    exit 1
+fi
+if [ -n "$SSH_PORT" ]; then
+    case "$SSH_PORT" in
+        ''|*[!0-9]*) echo "pager.sh: --ssh-port expects a number" >&2; exit 1 ;;
+    esac
+fi
 
 if ! resolve_uuid; then
     echo "${UUID_ERROR:-session not found: $SESSION (expected a UUID or a file)}" >&2
@@ -260,7 +385,8 @@ if [ "$NOTIFY" -eq 1 ]; then
     [ -z "$JOB_ID" ] && JOB_ID="notify"
 
     if [ "$DRY_RUN_SET" -eq 1 ]; then
-        echo "$(build_payload "$SUCCESS_STATUS" "$MESSAGE" "" "$DRY_RUN")"
+        payload=$(build_payload "$SUCCESS_STATUS" "$MESSAGE" "" "$DRY_RUN") || exit 1
+        printf '%s\n' "$payload"
         exit "$DRY_RUN"
     fi
     # --timer: wait this long before sending (your own alarm clock).
@@ -278,16 +404,51 @@ if [ -z "$PID" ] && [ -z "$RUN" ] && [ ! -t 0 ]; then
 fi
 
 [ -z "$PID" ] && [ -z "$RUN" ] && { EXIT_REASON="pager.sh: need --pid, --run, --notify, or piped stdin"; echo "$EXIT_REASON" >&2; exit 1; }
+if [ -n "$SSH_HOST" ] && [ -z "$RUN" ]; then
+    echo "pager.sh: --ssh-host requires --run or a command on stdin" >&2
+    exit 1
+fi
 [ -z "$MESSAGE" ] && MESSAGE="process done"
+
+# Fail before running the command when --gpg is unusable (missing gpg, bad key).
+if [ -n "$GPG_KEY" ]; then
+    gpg_encrypt "pager.sh gpg preflight" "$GPG_KEY" >/dev/null || exit 1
+fi
 
 collect_logs() {
     if [ -n "$SUCCESS_CMD" ]; then
         # NOTE: --success-cmd is intentionally evaluated by the shell. Only pass
         # a command you wrote yourself (operator-chosen), never external data.
-        eval "$SUCCESS_CMD" 2>&1 | tr "\n" " "
+        eval "$SUCCESS_CMD" 2>&1
     elif [ "$TAIL" -gt 0 ] && [ -n "$LOG" ] && [ "$LOG" != "/dev/null" ] && [ -f "$LOG" ]; then
-        tail -n "$TAIL" "$LOG" 2>/dev/null | tr "\n" " "
+        tail -n "$TAIL" "$LOG" 2>/dev/null
     fi
+}
+
+# Run $RUN locally or over ssh (--ssh-host); output goes to $LOG and the exit
+# code is returned. "$RUN" is passed to ssh as one argument, so no nested
+# quoting is needed inside the command.
+execute_command() {
+    if [ -n "$SSH_HOST" ]; then
+        set -- ssh -o BatchMode=yes
+        if [ -n "$SSH_USER" ]; then set -- "$@" -l "$SSH_USER"; fi
+        if [ -n "$SSH_KEY" ]; then set -- "$@" -i "$SSH_KEY"; fi
+        if [ -n "$SSH_PORT" ]; then set -- "$@" -p "$SSH_PORT"; fi
+        if [ -n "$SSH_OPTS" ]; then
+            _old_ifs=$IFS
+            IFS='
+'
+            for _opt in $SSH_OPTS; do
+                set -- "$@" -o "$_opt"
+            done
+            IFS=$_old_ifs
+        fi
+        set -- "$@" "$SSH_HOST" "$RUN"
+        "$@" >"$LOG" 2>&1
+        return $?
+    fi
+    sh -c "$RUN" >"$LOG" 2>&1
+    return $?
 }
 
 # Run mode: execute the command in the foreground, wait, report, exit with its code.
@@ -315,18 +476,22 @@ if [ -n "$RUN" ]; then
 
     if [ "$DRY_RUN_SET" -eq 1 ]; then
         if [ "$DRY_RUN" -eq 0 ]; then sim_status="$SUCCESS_STATUS"; else sim_status="$FAIL_STATUS"; fi
-        echo "$(build_payload "$sim_status" "$MESSAGE" "" "$DRY_RUN")"
+        payload=$(build_payload "$sim_status" "$MESSAGE" "" "$DRY_RUN") || exit 1
+        printf '%s\n' "$payload"
         exit "$DRY_RUN"
     fi
 
-    sh -c "$RUN" >"$LOG" 2>&1
+    execute_command
     EXIT_CODE=$?
     if [ "$EXIT_CODE" -eq 0 ]; then
         STATUS="$SUCCESS_STATUS"
     else
         STATUS="$FAIL_STATUS"
     fi
-    send_page "$STATUS" "$MESSAGE" "$(collect_logs)" "$EXIT_CODE"
+    if ! send_page "$STATUS" "$MESSAGE" "$(collect_logs)" "$EXIT_CODE"; then
+        # Encryption failure with --gpg must not look like a clean run.
+        if [ -n "$GPG_KEY" ]; then exit 1; fi
+    fi
     exit "$EXIT_CODE"
 fi
 
@@ -339,4 +504,6 @@ if [ -n "$SUCCESS_CMD" ]; then
     LOGS=$(collect_logs)
 fi
 send_page "$SUCCESS_STATUS" "$MESSAGE" "$LOGS" 0
+rc=$?
+if [ -n "$GPG_KEY" ] && [ "$rc" -ne 0 ]; then exit 1; fi
 exit 0

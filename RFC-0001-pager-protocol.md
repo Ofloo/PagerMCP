@@ -85,6 +85,8 @@ The build number is what identifies the exact image. A semantic version alone is
 - `PROJECT` and `JOB_ID` are free-form fields; `PROJECT` is omitted from the payload unless `--project` is given.
 - The wrapper exits with the exit code of the command it ran and never keeps running after the command finishes.
 - `--dry-run` (or `--dry-run=<code>`) prints the notification instead of sending it and exits with the configured code (default `0`).
+- `--ssh-host <host>` runs the command with ssh (`--ssh-user`, `--ssh-key`, `--ssh-port`, repeatable `--ssh-opt`; `BatchMode=yes` by default). The command is passed as one argument to ssh, so nested quoting is not needed; stdout/stderr are captured and the ssh exit code (255 on ssh failure) becomes `exit_code`.
+- `--gpg <key>` (inline armored public key, key-file path or keyring key-id) encrypts the page body (`message` + captured output) into `enc`, following the PagerAPP chat convention (RFC-PagerAPP §8): only the body is encrypted; `PROJECT`, `JOB_ID`, `status` and `exit_code` stay readable, and the mailbox UUID stays in the `Authorization` header. No key material is needed on a remote host. Without `--gpg` the page is plaintext; a failed encryption aborts the run instead of sending plaintext.
 
 The wrapper also reports failures of the wrapper itself, so a broken invocation does not disappear silently:
 

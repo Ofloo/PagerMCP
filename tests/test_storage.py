@@ -2703,3 +2703,164 @@ async def test_p2p_unknown_key_lookup_is_rate_limited(monkeypatch, tmp_path):
             await client.close()
     finally:
         await peer_client.close()
+
+
+def _stub_bin(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh_stub = bin_dir / "ssh"
+    ssh_stub.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$@\" > \"$STUB_ARGS\"\n"
+        "echo 'remote output line1'\n"
+        "echo 'remote output line2'\n"
+        "exit \"${STUB_RC:-0}\"\n"
+    )
+    ssh_stub.chmod(0o755)
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-d\" ]; then printf '%s' \"$2\" > \"$STUB_PAYLOAD\"; fi\n"
+        "  shift\n"
+        "done\n"
+        "exit 0\n"
+    )
+    curl_stub.chmod(0o755)
+    return bin_dir
+
+
+def test_pager_sh_ssh_wraps_command_and_captures_output(tmp_path):
+    from pathlib import Path
+
+    bin_dir = _stub_bin(tmp_path)
+    args_file = tmp_path / "args"
+    payload_file = tmp_path / "payload"
+    log_file = tmp_path / "log"
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+        "STUB_ARGS": str(args_file),
+        "STUB_PAYLOAD": str(payload_file),
+        "STUB_RC": "3",
+        "PAGER_URL": "http://stub",
+    })
+    result = subprocess.run(
+        [
+            "sh", "sample/pager.sh",
+            "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006",
+            "--ssh-host", "hostname", "--ssh-user", "root",
+            "--ssh-key", "/key", "--ssh-port", "2222",
+            "--ssh-opt", "StrictHostKeyChecking=accept-new",
+            "--ssh-opt", "ConnectTimeout=5",
+            "--run", 'echo "hello world"; exit 3',
+            "--log", str(log_file), "--tail", "5",
+            "--job-id", "j1", "--message", "remote done",
+        ],
+        cwd=Path(__file__).resolve().parent.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 3, result.stderr
+    args = args_file.read_text().splitlines()
+    assert args[:12] == [
+        "-o", "BatchMode=yes", "-l", "root", "-i", "/key", "-p", "2222",
+        "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=5",
+    ]
+    assert args[12:] == ["hostname", 'echo "hello world"; exit 3']
+    payload = json.loads(payload_file.read_text())
+    assert payload["JOB_ID"] == "j1"
+    assert payload["status"] == "failed"
+    assert payload["exit_code"] == 3
+    assert payload["message"] == "remote done"
+    assert payload["logs"] == "remote output line1 remote output line2"
+
+
+@requires_gpg
+def test_pager_sh_gpg_encrypts_page_body(tmp_path):
+    from pathlib import Path
+
+    gnupg_home = tmp_path / "gnupg"
+    gnupg_home.mkdir()
+    gnupg_home.chmod(0o700)
+    gen_env = dict(os.environ, GNUPGHOME=str(gnupg_home))
+    subprocess.run(
+        ["gpg", "--batch", "--quiet", "--passphrase", "", "--quick-generate-key",
+         "Pager Test <test@example.com>", "default", "default", "never"],
+        env=gen_env, capture_output=True, check=True,
+    )
+    pub_file = tmp_path / "pub.asc"
+    public = subprocess.run(
+        ["gpg", "--homedir", str(gnupg_home), "--armor", "--export", "test@example.com"],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    pub_file.write_text(public)
+    keyid = subprocess.run(
+        ["gpg", "--homedir", str(gnupg_home), "--with-colons", "--list-keys", "test@example.com"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    keyid = next(line.split(":")[4] for line in keyid.splitlines() if line.startswith("pub:"))
+
+    def run_dry(args, extra_env=None):
+        env = dict(os.environ, **(extra_env or {}))
+        return subprocess.run(
+            ["sh", "sample/pager.sh", "--notify", "--dry-run", "--session",
+             "8f4812af-ffe1-484f-b73f-314a3e01b006", "--message", "geheim bericht",
+             "--job-id", "t1", "--project", "P"] + args,
+            cwd=Path(__file__).resolve().parent.parent,
+            env=env, capture_output=True, text=True,
+        )
+
+    def decrypt(payload):
+        return subprocess.run(
+            ["gpg", "--homedir", str(gnupg_home), "--batch", "--decrypt"],
+            input=payload["enc"].encode(), capture_output=True, check=True,
+        ).stdout.decode()
+
+    # key file and inline armored key both work; the metadata stays readable
+    for args in (["--gpg", str(pub_file)], ["--gpg", public]):
+        result = run_dry(args)
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert list(payload.keys()) == ["PROJECT", "JOB_ID", "status", "exit_code", "enc"]
+        assert payload["JOB_ID"] == "t1" and payload["PROJECT"] == "P"
+        assert decrypt(payload) == "geheim bericht"
+    # keyring lookup
+    result = run_dry(["--gpg", keyid], {"GNUPGHOME": str(gnupg_home)})
+    assert result.returncode == 0, result.stderr
+    assert decrypt(json.loads(result.stdout)) == "geheim bericht"
+    # without --gpg the page stays plaintext
+    plain = json.loads(run_dry([]).stdout)
+    assert plain["message"] == "geheim bericht" and "enc" not in plain
+    # a bad key fails instead of falling back to plaintext
+    bad = run_dry(["--gpg", "0xDOESNOTEXIST"])
+    assert bad.returncode != 0 and "gpg encryption failed" in bad.stderr
+
+    # ssh + gpg: the encrypted body carries the message and the remote output
+    bin_dir = _stub_bin(tmp_path)
+    payload_file = tmp_path / "payload-ssh"
+    log_file = tmp_path / "log-ssh"
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+        "STUB_ARGS": str(tmp_path / "args-ssh"),
+        "STUB_PAYLOAD": str(payload_file),
+        "STUB_RC": "0",
+        "PAGER_URL": "http://stub",
+    })
+    result = subprocess.run(
+        [
+            "sh", "sample/pager.sh",
+            "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006",
+            "--ssh-host", "hostname", "--run", "uname -a",
+            "--log", str(log_file), "--tail", "5",
+            "--gpg", str(pub_file), "--message", "remote result", "--job-id", "j2",
+        ],
+        cwd=Path(__file__).resolve().parent.parent,
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(payload_file.read_text())
+    assert "message" not in payload and "logs" not in payload
+    assert decrypt(payload) == "remote result\nremote output line1\nremote output line2"
