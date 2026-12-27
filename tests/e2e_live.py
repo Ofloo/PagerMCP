@@ -164,6 +164,46 @@ def main():
         s, d = req("POST", "/notify", plain)
         check("p2p plain uuid rejected", s == 400)
 
+    # --- per-mailbox public-key cache (short-lived, one-shot handoff) ---
+    keys_settings = settings.get("keys", {})
+    check("settings keys block", keys_settings.get("ttl_seconds", 0) > 0
+          and keys_settings.get("max_ttl_seconds", 0) <= settings.get("retention", {}).get("message_ttl_seconds", 0))
+    pub_for_key = p2p.get("public_key")
+    if pub_for_key and keys_settings:
+        ktok = new_mailbox()
+        put_req = urllib.request.Request(
+            BASE + f"/mailboxes/{ktok}/key",
+            data=json.dumps({"key": pub_for_key}).encode(),
+            method="PUT",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {ktok}"},
+        )
+        try:
+            with urllib.request.urlopen(put_req, timeout=12) as resp:
+                put_status = resp.status
+                kd = json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            put_status = e.code
+            kd = e.read().decode(errors="replace")
+        check("key cache publish", put_status == 200 and bool(kd.get("fingerprint"))
+              and kd.get("ttl_seconds") == keys_settings.get("ttl_seconds"), kd)
+        s, d = req("GET", f"/mailboxes/{ktok}/key")
+        check("key cache fetch is one-shot", s == 200 and "BEGIN PGP PUBLIC KEY" in d.get("key", "")
+              and bool(d.get("fingerprint")) and d.get("ttl_seconds") == keys_settings.get("ttl_seconds"))
+        s, d = req("GET", f"/mailboxes/{ktok}/key")
+        check("key cache consumed after fetch", s == 404)
+        bad_req = urllib.request.Request(
+            BASE + f"/mailboxes/{ktok}/key",
+            data=json.dumps({"key": pub_for_key}).encode(),
+            method="PUT",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {uuidmod.uuid4()}"},
+        )
+        try:
+            with urllib.request.urlopen(bad_req, timeout=12) as resp:
+                bad_status = resp.status
+        except urllib.error.HTTPError as e:
+            bad_status = e.code
+        check("key cache rejects wrong bearer", bad_status == 403)
+
     # --- webclient retention ---
     token3 = new_mailbox()
     s, d = req("POST", f"/mailboxes/{token3}/mode", {"webclient": True})

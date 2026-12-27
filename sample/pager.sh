@@ -23,6 +23,10 @@
 #   5) Run a command on a remote host over ssh and encrypt the result:
 #        pager.sh --fork --ssh-host hostname --ssh-user root \
 #                 --run "df -h /" --gpg recipient.asc --job-id disk --message "disk"
+#   6) Publish or fetch a mailbox's public key (short-lived per-mailbox cache):
+#        pager.sh --gpg-publish ~/my-key.asc           # publish your key for your UUID
+#        pager.sh --gpg-fetch <uuid> --gpg-out k.asc   # fetch the key for a mailbox
+#        pager.sh --gpg <uuid> --run "uptime"          # fetch, encrypt, send
 #
 # Options:
 #   --pid <PID>            existing PID to watch
@@ -36,10 +40,33 @@
 #   --ssh-opt <opt>        extra ssh -o option (repeatable; BatchMode=yes default)
 #   --gpg <key>            encrypt the page body (message + output) to a public
 #                          key and send it as "enc" (PagerAPP chat convention):
-#                          inline armored key, a key-file path, or a key-id in
-#                          the local keyring. Without --gpg the page stays
-#                          plaintext. Needs only the gpg binary and the public
-#                          key; no key material is needed on a remote host.
+#                          inline armored key, a key-file path, a key-id in the
+#                          local keyring, or a mailbox UUID (the key cached for
+#                          that UUID is fetched fresh first, see --gpg-fetch).
+#                          Without --gpg the page stays plaintext. Needs only the
+#                          gpg binary and the public key; no key material is
+#                          needed on a remote host.
+#   --gpg-publish <key>    publish a PGP public key for your mailbox UUID
+#                          (--session/.pager_session). <key> is inline armored,
+#                          a key-file path or a keyring key-id; only the public
+#                          part is sent (a private key file is exported to its
+#                          public key, never uploaded). The server caches it
+#                          for KEY_TTL_DAYS (default 3 days, never longer than
+#                          the message TTL) and removes it after one fetch;
+#                          re-publish to renew.
+#   --gpg-fetch <uuid>     fetch the public key cached for <uuid>. The server
+#                          hands the key out once (GET consumes the entry); the
+#                          key is cached locally per mailbox in
+#                          ~/.config/pager/keys/<uuid>.asc (TOFU fingerprint)
+#                          and reused while its TTL is valid. Prints the armored
+#                          key on stdout, fingerprint/expiry on stderr.
+#   --gpg-out <file>       with --gpg-fetch: write the fetched key to <file>
+#                          instead of stdout.
+#   --gpg-ttl <days>       with --gpg-publish: requested lifetime in days
+#                          (the server clamps it to KEY_TTL_DAYS/MESSAGE_TTL_DAYS).
+#   --force                accept a key whose fingerprint differs from the
+#                          locally cached one (otherwise the key change is
+#                          refused).
 #   --fork                 run in the background and return immediately;
 #                          the notification is sent when the job finishes
 #   --notify               send one notification immediately (message from stdin/--message)
@@ -63,6 +90,8 @@
 #
 # Environment:
 #   PAGER_URL              server URL (default: https://pager.ofloo.io)
+#   PAGER_KEY_CACHE        local per-mailbox key cache directory
+#                          (default: ${XDG_CONFIG_HOME:-~/.config}/pager/keys)
 #
 # Exit codes:
 #   --run/--pid: the exit code of the watched command (pid: 0 when it stops)
@@ -77,6 +106,9 @@ PID=""; RUN=""; MESSAGE=""; JOB_ID=""; PROJECT=""
 SUCCESS_STATUS="success"; FAIL_STATUS="failed"; SUCCESS_CMD=""
 LOG=""; INTERVAL=10; TAIL=10; VERBOSE=0; NOTIFY=0; DRY_RUN=""
 GPG_KEY=""; SSH_HOST=""; SSH_USER=""; SSH_KEY=""; SSH_PORT=""; SSH_OPTS=""
+GPG_PUBLISH=""; GPG_FETCH=""; GPG_OUT=""; GPG_TTL=""; FORCE=0
+KEY_CACHE_DIR="${PAGER_KEY_CACHE:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/pager/keys}"
+KEY_FILE=""; KEY_FINGERPRINT=""; KEY_UID=""; KEY_EXPIRES_AT=""; KEY_SOURCE=""
 
 json_escape() {
     # JSON allows no raw control characters: tab becomes a space, CR and other
@@ -146,6 +178,300 @@ gpg_encrypt() {
         return 1
     fi
     printf '%s\n' "$out"
+}
+
+# --- per-mailbox public-key cache (pager.sh --gpg-publish / --gpg-fetch) ----
+
+# Print the JSON string value of field $2 from the single-line JSON $1
+# (unescaping \" \\ \n \t \r). Returns 1 when the field is absent.
+json_str_field() {
+    printf '%s' "$1" | awk -v field="$2" '
+    {
+        s = $0
+        marker = "\"" field "\":"
+        start = index(s, marker)
+        if (start == 0) exit 1
+        rest = substr(s, start + length(marker))
+        sub(/^[ \t]*/, "", rest)
+        if (substr(rest, 1, 1) != "\"") exit 1
+        rest = substr(rest, 2)
+        out = ""; esc = 0
+        for (i = 1; i <= length(rest); i++) {
+            c = substr(rest, i, 1)
+            if (esc) {
+                if (c == "n") out = out "\n"
+                else if (c == "t") out = out "\t"
+                else if (c == "r") out = out ""
+                else out = out c
+                esc = 0
+            } else if (c == "\\") esc = 1
+            else if (c == "\"") break
+            else out = out c
+        }
+        printf "%s", out
+        exit 0
+    }'
+}
+
+# Print the JSON number value of field $2 from the single-line JSON $1.
+json_num_field() {
+    printf '%s' "$1" | awk -v field="$2" '
+    {
+        s = $0
+        marker = "\"" field "\":"
+        start = index(s, marker)
+        if (start == 0) exit 1
+        rest = substr(s, start + length(marker))
+        sub(/^[ \t]*/, "", rest)
+        if (!match(rest, /^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/)) exit 1
+        print substr(rest, RSTART, RLENGTH)
+        exit 0
+    }'
+}
+
+# Canonicalize a key input into the public armor for $2: writes pub.asc,
+# fingerprint and (optionally) uid. $1 is inline armored, a key-file path or a
+# keyring selector. A private key file is exported to its public key only.
+gpg_canonical_public() {
+    key_input="$1"; outdir="$2"
+    if ! command -v gpg >/dev/null 2>&1; then
+        echo "pager.sh: key operations require the gpg binary" >&2
+        return 1
+    fi
+    home=$(mktemp -d 2>/dev/null) || { echo "pager.sh: cannot create a temp GNUPGHOME" >&2; return 1; }
+    chmod 700 "$home" 2>/dev/null || true
+    case "$key_input" in
+        "-----BEGIN PGP"*)
+            printf '%s\n' "$key_input" > "$outdir/input.asc"
+            ;;
+        *)
+            if [ -f "$key_input" ]; then
+                cp "$key_input" "$outdir/input.asc" 2>/dev/null || { echo "pager.sh: cannot read key file $key_input" >&2; rm -rf "$home"; return 1; }
+            else
+                if ! gpg --batch --armor --export "$key_input" > "$outdir/input.asc" 2>/dev/null || [ ! -s "$outdir/input.asc" ]; then
+                    echo "pager.sh: no public key for '$key_input' (expected an armored key, a key file or a keyring key-id)" >&2
+                    rm -rf "$home"
+                    return 1
+                fi
+            fi
+            ;;
+    esac
+    if ! gpg --homedir "$home" --batch --import "$outdir/input.asc" >/dev/null 2>&1; then
+        echo "pager.sh: cannot import public key" >&2
+        rm -rf "$home"
+        return 1
+    fi
+    cols=$(gpg --homedir "$home" --batch --with-colons --list-keys 2>/dev/null)
+    npub=$(printf '%s\n' "$cols" | grep -c '^pub:')
+    if [ "$npub" -ne 1 ]; then
+        echo "pager.sh: expected exactly one public key, got $npub" >&2
+        rm -rf "$home"
+        return 1
+    fi
+    fpr=$(printf '%s\n' "$cols" | awk -F: '$1 == "fpr" { print $10; exit }')
+    uid=$(printf '%s\n' "$cols" | awk -F: '$1 == "uid" { print $10; exit }')
+    if [ -z "$fpr" ]; then
+        echo "pager.sh: could not determine the key fingerprint" >&2
+        rm -rf "$home"
+        return 1
+    fi
+    if ! printf '%s\n' "$cols" | awk -F: '($1 == "pub" || $1 == "sub") && $12 ~ /[eE]/ { found=1 } END { exit !found }'; then
+        echo "pager.sh: key $fpr has no encryption-capable key or subkey" >&2
+        rm -rf "$home"
+        return 1
+    fi
+    gpg --homedir "$home" --batch --armor --export "$fpr" > "$outdir/pub.asc" 2>/dev/null
+    if [ ! -s "$outdir/pub.asc" ]; then
+        echo "pager.sh: cannot export the public key" >&2
+        rm -rf "$home"
+        return 1
+    fi
+    [ -n "$uid" ] && printf '%s\n' "$uid" > "$outdir/uid"
+    printf '%s\n' "$fpr" > "$outdir/fingerprint"
+    if command -v gpgconf >/dev/null 2>&1; then
+        gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || true
+    fi
+    rm -rf "$home"
+    return 0
+}
+
+run_gpg_publish() {
+    key_input="$1"
+    work=$(mktemp -d 2>/dev/null) || { echo "pager.sh: cannot create a temp directory" >&2; return 1; }
+    if ! gpg_canonical_public "$key_input" "$work"; then
+        rm -rf "$work"
+        return 1
+    fi
+    fpr=$(cat "$work/fingerprint")
+    uid=$(cat "$work/uid" 2>/dev/null || true)
+    armor=$(cat "$work/pub.asc")
+    ttl_json=""
+    if [ -n "$GPG_TTL" ]; then
+        case "$GPG_TTL" in
+            ''|*[!0-9]*) echo "pager.sh: --gpg-ttl expects whole days" >&2; rm -rf "$work"; return 1 ;;
+        esac
+        if [ "$GPG_TTL" -le 0 ]; then
+            echo "pager.sh: --gpg-ttl must be at least 1 day" >&2
+            rm -rf "$work"
+            return 1
+        fi
+        ttl_json=",\"ttl_seconds\":$((GPG_TTL * 86400))"
+    fi
+    body="{\"key\":\"$(json_escape_nl "$armor")\"$ttl_json}"
+    if [ "$DRY_RUN_SET" -eq 1 ]; then
+        printf '%s\n' "$body"
+        rc="$DRY_RUN"
+        rm -rf "$work"
+        return "$rc"
+    fi
+    code=$(curl -sS --max-time 15 -L --max-redirs 5 -X PUT \
+        -H "Authorization: Bearer ${UUID}" -H "Content-Type: application/json" \
+        --data "$body" -o "$work/resp" -w '%{http_code}' \
+        "${SERVER_URL}/mailboxes/${UUID}/key" 2>"$work/curlerr")
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$code" ]; then
+        echo "pager.sh: cannot publish key to ${SERVER_URL} ($(cat "$work/curlerr" 2>/dev/null))" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    if [ "$code" != "200" ]; then
+        echo "pager.sh: publishing key failed (HTTP $code): $(cat "$work/resp" 2>/dev/null)" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    resp=$(cat "$work/resp")
+    granted_fpr=$(json_str_field "$resp" fingerprint 2>/dev/null || printf '%s' "$fpr")
+    ttl=$(json_num_field "$resp" ttl_seconds 2>/dev/null || true)
+    printf 'pager.sh: published key %s (%s) for %s (ttl %s s)\n' "$granted_fpr" "${uid:-no uid}" "$UUID" "${ttl:-?}"
+    rm -rf "$work"
+    return 0
+}
+
+# Fetch the cached public key for mailbox UUID $1: fresh from the server first
+# (the GET consumes the server entry), then the local per-mailbox cache while
+# its TTL is valid. Sets KEY_FILE/KEY_FINGERPRINT/KEY_UID/KEY_EXPIRES_AT/
+# KEY_SOURCE. Refuses a changed fingerprint unless --force.
+fetch_key() {
+    key_uuid="$1"
+    if ! is_uuid "$key_uuid"; then
+        if looks_like_uuid "$key_uuid"; then
+            uuid_shape_error "$key_uuid"
+        else
+            UUID_ERROR="invalid UUID: $key_uuid (expected 36 characters: 8-4-4-4-12 hex)"
+        fi
+        echo "pager.sh: $UUID_ERROR" >&2
+        return 1
+    fi
+    if ! mkdir -p "$KEY_CACHE_DIR" 2>/dev/null || ! chmod 700 "$KEY_CACHE_DIR" 2>/dev/null; then
+        echo "pager.sh: cannot create key cache directory $KEY_CACHE_DIR" >&2
+        return 1
+    fi
+    asc="$KEY_CACHE_DIR/$key_uuid.asc"
+    meta="$KEY_CACHE_DIR/$key_uuid.meta"
+    work=$(mktemp -d 2>/dev/null) || { echo "pager.sh: cannot create a temp directory" >&2; return 1; }
+    code=$(curl -sS --max-time 15 -L --max-redirs 5 -H "Accept: application/json" \
+        -o "$work/resp" -w '%{http_code}' \
+        "${SERVER_URL}/mailboxes/${key_uuid}/key" 2>"$work/curlerr")
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$code" ]; then
+        echo "pager.sh: cannot fetch key for $key_uuid from ${SERVER_URL} ($(cat "$work/curlerr" 2>/dev/null))" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    if [ "$code" = "200" ]; then
+        json=$(cat "$work/resp")
+        armor=$(json_str_field "$json" key) || { echo "pager.sh: malformed key response for $key_uuid" >&2; rm -rf "$work"; return 1; }
+        server_fpr=$(json_str_field "$json" fingerprint 2>/dev/null || true)
+        expires_at=$(json_num_field "$json" expires_at 2>/dev/null || true)
+        mkdir -p "$work/canon"
+        if ! gpg_canonical_public "$armor" "$work/canon"; then
+            rm -rf "$work"
+            return 1
+        fi
+        fpr=$(cat "$work/canon/fingerprint")
+        uid=$(cat "$work/canon/uid" 2>/dev/null || true)
+        if [ -n "$server_fpr" ] && [ "$server_fpr" != "$fpr" ]; then
+            echo "pager.sh: key fingerprint mismatch for $key_uuid: server says $server_fpr, key is $fpr" >&2
+            rm -rf "$work"
+            return 1
+        fi
+        if [ -f "$meta" ]; then
+            old_fpr=$(sed -n 's/^fingerprint=//p' "$meta" | head -n 1)
+            if [ -n "$old_fpr" ] && [ "$old_fpr" != "$fpr" ] && [ "$FORCE" -ne 1 ]; then
+                echo "pager.sh: key for $key_uuid changed (cached $old_fpr, server $fpr); use --force to accept" >&2
+                rm -rf "$work"
+                return 1
+            fi
+        fi
+        cp "$work/canon/pub.asc" "$asc" && chmod 600 "$asc" 2>/dev/null || true
+        expires_int=${expires_at%%.*}
+        case "$expires_int" in ''|*[!0-9]*) expires_int="" ;; esac
+        {
+            printf 'fingerprint=%s\n' "$fpr"
+            printf 'uid=%s\n' "$uid"
+            printf 'expires_at=%s\n' "$expires_int"
+            printf 'fetched_at=%s\n' "$(date +%s)"
+        } > "$meta"
+        chmod 600 "$meta" 2>/dev/null || true
+        KEY_SOURCE=server
+        KEY_EXPIRES_AT="$expires_int"
+    elif [ "$code" = "404" ]; then
+        if [ ! -s "$asc" ] || [ ! -f "$meta" ]; then
+            echo "pager.sh: no key published for $key_uuid (ask the owner to publish it, e.g. pager.sh --gpg-publish)" >&2
+            rm -rf "$work"
+            return 1
+        fi
+        fpr=$(sed -n 's/^fingerprint=//p' "$meta" | head -n 1)
+        uid=$(sed -n 's/^uid=//p' "$meta" | head -n 1)
+        expires_int=$(sed -n 's/^expires_at=//p' "$meta" | head -n 1)
+        case "$expires_int" in
+            ''|*[!0-9]*) echo "pager.sh: cached key for $key_uuid has no expiry; ask the owner to publish it again" >&2; rm -rf "$work"; return 1 ;;
+        esac
+        if [ "$(date +%s)" -ge "$expires_int" ]; then
+            echo "pager.sh: no key published for $key_uuid and the cached key expired; ask the owner to publish it again" >&2
+            rm -rf "$work"
+            return 1
+        fi
+        KEY_SOURCE=cache
+        KEY_EXPIRES_AT="$expires_int"
+    else
+        echo "pager.sh: fetching key for $key_uuid failed (HTTP $code): $(cat "$work/resp" 2>/dev/null)" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    rm -rf "$work"
+    KEY_FILE="$asc"
+    KEY_FINGERPRINT="$fpr"
+    KEY_UID="$uid"
+    return 0
+}
+
+key_info() {
+    # Print the fetched-key status line on stderr (never on stdout).
+    now=$(date +%s)
+    left=0
+    case "$KEY_EXPIRES_AT" in
+        ''|*[!0-9]*) left=0 ;;
+        *) if [ "$KEY_EXPIRES_AT" -gt "$now" ]; then left=$(( (KEY_EXPIRES_AT - now + 86399) / 86400 )); fi ;;
+    esac
+    printf 'pager.sh: key %s (%s) for %s: from %s, expires in %sd\n' \
+        "$KEY_FINGERPRINT" "${KEY_UID:-no uid}" "$1" "$KEY_SOURCE" "$left" >&2
+}
+
+run_gpg_fetch() {
+    if ! fetch_key "$GPG_FETCH"; then
+        return 1
+    fi
+    key_info "$GPG_FETCH"
+    if [ -n "$GPG_OUT" ]; then
+        if ! cp "$KEY_FILE" "$GPG_OUT" 2>/dev/null; then
+            echo "pager.sh: cannot write key to $GPG_OUT" >&2
+            return 1
+        fi
+    else
+        cat "$KEY_FILE"
+    fi
+    return 0
 }
 
 build_payload() {
@@ -322,6 +648,11 @@ while [ $# -gt 0 ]; do
         --ssh-opt)        if [ -n "$SSH_OPTS" ]; then SSH_OPTS="$SSH_OPTS
 $2"; else SSH_OPTS="$2"; fi; shift 2 ;;
         --gpg)            GPG_KEY="$2"; shift 2 ;;
+        --gpg-publish)    GPG_PUBLISH="$2"; shift 2 ;;
+        --gpg-fetch)      GPG_FETCH="$2"; shift 2 ;;
+        --gpg-out)        GPG_OUT="$2"; shift 2 ;;
+        --gpg-ttl)        GPG_TTL="$2"; shift 2 ;;
+        --force)          FORCE=1; shift ;;
         --fork)           FORK=1; shift ;;
         --timer|--delay|--alarmclock) TIMER="$2"; shift 2 ;;
         --notify)         NOTIFY=1; shift ;;
@@ -364,6 +695,37 @@ if [ -n "$SSH_PORT" ]; then
     esac
 fi
 
+# --gpg-publish / --gpg-fetch: standalone key-cache modes (never send a page).
+if [ -n "$GPG_PUBLISH" ] && [ -n "$GPG_FETCH" ]; then
+    echo "pager.sh: --gpg-publish and --gpg-fetch cannot be combined" >&2
+    exit 1
+fi
+if [ -n "$GPG_OUT" ] && [ -z "$GPG_FETCH" ]; then
+    echo "pager.sh: --gpg-out requires --gpg-fetch" >&2
+    exit 1
+fi
+if [ -n "$GPG_TTL" ] && [ -z "$GPG_PUBLISH" ]; then
+    echo "pager.sh: --gpg-ttl requires --gpg-publish" >&2
+    exit 1
+fi
+if [ -n "$GPG_PUBLISH$GPG_FETCH" ]; then
+    if [ -n "$RUN$PID$SSH_HOST$TIMER" ] || [ "$NOTIFY" -eq 1 ]; then
+        echo "pager.sh: --gpg-publish/--gpg-fetch cannot be combined with --run/--pid/--notify/--timer/--ssh-host" >&2
+        exit 1
+    fi
+    NOTIFIED=1
+    if [ -n "$GPG_FETCH" ]; then
+        run_gpg_fetch || exit 1
+        exit 0
+    fi
+    if ! resolve_uuid; then
+        echo "${UUID_ERROR:-session not found: $SESSION (expected a UUID or a file)}" >&2
+        exit 1
+    fi
+    run_gpg_publish "$GPG_PUBLISH" || exit 1
+    exit 0
+fi
+
 if ! resolve_uuid; then
     echo "${UUID_ERROR:-session not found: $SESSION (expected a UUID or a file)}" >&2
     exit 1
@@ -374,6 +736,17 @@ if [ -n "$TIMER" ]; then
     case "$TIMER" in
         ''|*[!0-9]*) echo "pager.sh: --timer expects whole seconds" >&2; exit 1 ;;
     esac
+fi
+
+# --gpg <uuid>: fetch the recipient's cached public key (fresh; the server
+# hands it out once) and encrypt to it. Must happen before the mode branches so
+# --notify, --dry-run and --run all use the fetched key.
+if [ -n "$GPG_KEY" ] && is_uuid "$GPG_KEY"; then
+    if ! fetch_key "$GPG_KEY"; then
+        exit 1
+    fi
+    key_info "$GPG_KEY"
+    GPG_KEY="$KEY_FILE"
 fi
 
 # Immediate notify mode: no command watching, just send one notification.

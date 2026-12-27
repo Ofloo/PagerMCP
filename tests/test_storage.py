@@ -2864,3 +2864,352 @@ def test_pager_sh_gpg_encrypts_page_body(tmp_path):
     payload = json.loads(payload_file.read_text())
     assert "message" not in payload and "logs" not in payload
     assert decrypt(payload) == "remote result\nremote output line1\nremote output line2"
+
+
+# --- per-mailbox public-key cache (v0.20.0) --------------------------------
+
+
+def _gen_pgp_keypair(tmp_path, name="Pager Key", email="key@example.com"):
+    home = tmp_path / "gen-gnupg"
+    home.mkdir(parents=True, exist_ok=True)
+    home.chmod(0o700)
+    subprocess.run(
+        ["gpg", "--homedir", str(home), "--batch", "--quiet", "--passphrase", "",
+         "--quick-generate-key", f"{name} <{email}>", "default", "default", "never"],
+        capture_output=True, check=True,
+    )
+    armor = subprocess.run(
+        ["gpg", "--homedir", str(home), "--armor", "--export", email],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    cols = subprocess.run(
+        ["gpg", "--homedir", str(home), "--with-colons", "--list-keys", email],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    fpr = next(line.split(":")[9] for line in cols.splitlines() if line.startswith("fpr:"))
+    return home, armor, fpr
+
+
+def test_mailbox_key_cache_is_short_lived_and_one_shot():
+    token = "11111111-1111-1111-1111-111111111111"
+    store = MailboxStore(None, 30 * 86400, 7 * 86400, 128)
+    now = time.time()
+    store.put_key(token, "ARMOR", "FPR", now, now + 259200)
+    record = store.get_key(token)
+    assert record == {"key": "ARMOR", "fingerprint": "FPR", "created_at": now, "expires_at": now + 259200}
+    # one-shot handoff: the first fetch returns the key and removes it at once
+    assert store.get_key(token, consume=True)["key"] == "ARMOR"
+    assert store.get_key(token) is None
+    assert store.get_key(token, consume=True) is None
+    # an expired record is treated as absent and removed
+    store.put_key(token, "OLD", "FPR", 0.0, 1.0)
+    assert store.get_key(token) is None
+    assert store.get_key(token, consume=True) is None
+    # explicit deletion
+    store.put_key(token, "ARMOR", "FPR", now, now + 3600)
+    assert store.delete_key(token) is True
+    assert store.delete_key(token) is False
+    assert store.get_key(token) is None
+
+
+def test_mailbox_key_cache_sqlite_persistence_purge_and_mailbox_delete(tmp_path):
+    token = "22222222-2222-2222-2222-222222222222"
+    store = MailboxStore(str(tmp_path), 30 * 86400, 7 * 86400, 128)
+    now = time.time()
+    store.put_key(token, "ARMOR", "FPR", now, now + 3600)
+    # survives a restart
+    reopened = MailboxStore(str(tmp_path), 30 * 86400, 7 * 86400, 128)
+    assert reopened.get_key(token)["fingerprint"] == "FPR"
+    # purge drops expired keys
+    reopened.put_key(token, "OLD", "FPR", now - 10, now - 5)
+    reopened.purge()
+    assert reopened.get_key(token) is None
+    # deleting a mailbox removes its cached key too
+    reopened.put_key(token, "ARMOR", "FPR", now, now + 3600)
+    reopened.delete_mailbox(token)
+    assert reopened.get_key(token) is None
+    # inserting a new key replaces the previous one
+    reopened.put_key(token, "A", "FPR-A", now, now + 3600)
+    reopened.put_key(token, "B", "FPR-B", now, now + 3600)
+    assert reopened.get_key(token)["fingerprint"] == "FPR-B"
+
+
+def test_mailbox_key_cache_moves_with_the_mailbox():
+    token = "33333333-3333-3333-3333-333333333333"
+    now = time.time()
+    source = MailboxStore(None, 30 * 86400, 7 * 86400, 128)
+    source.touch(token)
+    source.put_key(token, "ARMOR", "FPR", now, now + 3600)
+    state = source.export_mailbox(token)
+    assert state["key"]["fingerprint"] == "FPR"
+    target = MailboxStore(None, 30 * 86400, 7 * 86400, 128)
+    target.import_mailbox(state)
+    assert target.get_key(token)["key"] == "ARMOR"
+    # a merge never overwrites a newer local key with an older one
+    older = dict(state, key={"key": "OLD", "fingerprint": "OLD", "created_at": now - 100, "expires_at": now + 3600})
+    target.merge_import(older)
+    assert target.get_key(token)["fingerprint"] == "FPR"
+    # the source mailboxes only carry a key record; delete_mailbox drops it
+    source.delete_mailbox(token)
+    assert source.get_key(token) is None
+
+
+@requires_gpg
+@pytest.mark.asyncio
+async def test_mailbox_key_endpoint_contract(monkeypatch, tmp_path):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    monkeypatch.setenv("KEY_TTL_DAYS", "3")
+    monkeypatch.setenv("MESSAGE_TTL_DAYS", "7")
+    app = build_app()
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        settings = await (await client.get("/settings")).json()
+        assert settings["keys"]["ttl_seconds"] == 3 * 86400
+        assert settings["keys"]["max_ttl_seconds"] == 3 * 86400
+        assert settings["keys"]["max_bytes"] > 0
+        _, armor, fpr = _gen_pgp_keypair(tmp_path)
+        token = (await (await client.post("/mailboxes")).json())["uuid"]
+        auth = {"Authorization": f"Bearer {token}"}
+        wrong = {"Authorization": "Bearer " + str(uuid.uuid4())}
+        # nothing published yet
+        assert (await client.get(f"/mailboxes/{token}/key")).status == 404
+        # a wrong Bearer token is refused
+        assert (await client.put(f"/mailboxes/{token}/key", json={"key": armor}, headers=wrong)).status == 403
+        # publish (the PagerAPP body: just the armored key, no ttl_seconds)
+        before = time.time()
+        put = await client.put(f"/mailboxes/{token}/key", json={"key": armor}, headers=auth)
+        assert put.status == 200
+        data = await put.json()
+        assert data["fingerprint"] == fpr
+        assert data["ttl_seconds"] == 3 * 86400
+        assert abs(data["expires_at"] - (before + 3 * 86400)) < 60
+        # public one-shot fetch: the key is handed out once, then consumed
+        first = await client.get(f"/mailboxes/{token}/key")
+        assert first.status == 200
+        fetched = await first.json()
+        assert fetched["fingerprint"] == fpr and "BEGIN PGP PUBLIC KEY BLOCK" in fetched["key"]
+        assert fetched["ttl_seconds"] == 3 * 86400
+        assert (await client.get(f"/mailboxes/{token}/key")).status == 404
+        # republish with a long ttl: clamped to the server maximum
+        put2 = await client.put(f"/mailboxes/{token}/key", json={"key": armor, "ttl_seconds": 99 * 86400}, headers=auth)
+        assert put2.status == 200 and (await put2.json())["ttl_seconds"] == 3 * 86400
+        # invalid, private, oversized keys and bad ttls are rejected
+        assert (await client.put(f"/mailboxes/{token}/key", json={"key": "not a key"}, headers=auth)).status == 400
+        assert (await client.put(f"/mailboxes/{token}/key", json={"key": "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc"}, headers=auth)).status == 400
+        assert (await client.put(f"/mailboxes/{token}/key", json={"key": armor, "ttl_seconds": 0}, headers=auth)).status == 400
+        assert (await client.put(f"/mailboxes/{token}/key", json={"key": armor, "ttl_seconds": "x"}, headers=auth)).status == 400
+        assert (await client.put(f"/mailboxes/{token}/key", json={"key": "A" * 40000}, headers=auth)).status in (400, 413)
+        assert (await client.put("/mailboxes/not-a-uuid/key", json={"key": armor}, headers={"Authorization": "Bearer not-a-uuid"})).status == 400
+        # wrong bearer on delete is refused; right one deletes
+        assert (await client.delete(f"/mailboxes/{token}/key", headers=wrong)).status == 403
+        assert (await client.delete(f"/mailboxes/{token}/key", headers=auth)).status == 200
+        assert (await client.get(f"/mailboxes/{token}/key")).status == 404
+        # a key TTL longer than the message TTL is clamped to the message TTL
+        monkeypatch.setenv("KEY_TTL_DAYS", "30")
+        monkeypatch.setenv("MESSAGE_TTL_DAYS", "7")
+        app2 = build_app()
+        client2 = TestClient(TestServer(app2))
+        await client2.start_server()
+        try:
+            settings2 = await (await client2.get("/settings")).json()
+            assert settings2["keys"]["ttl_seconds"] == 7 * 86400
+            assert settings2["keys"]["max_ttl_seconds"] == 7 * 86400
+        finally:
+            await client2.close()
+    finally:
+        await client.close()
+
+
+def _stub_key_curl(tmp_path):
+    bin_dir = tmp_path / "bin-key"
+    bin_dir.mkdir(exist_ok=True)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        "method=GET; out=\"\"; data=\"\"; url=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -X|--request) method=\"$2\"; shift 2 ;;\n"
+        "    -o) out=\"$2\"; shift 2 ;;\n"
+        "    --data) data=\"$2\"; shift 2 ;;\n"
+        "    http://*|https://*) url=\"$1\"; shift ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "printf '%s %s\\n' \"$method\" \"$url\" >> \"$STUB_CURL_LOG\"\n"
+        "if [ \"$method\" = \"PUT\" ]; then\n"
+        "  printf '%s' \"$data\" > \"$STUB_PUT_BODY\"\n"
+        "  body=\"${STUB_PUT_RESP:-{}}\"\n"
+        "  code=\"${STUB_PUT_CODE:-200}\"\n"
+        "else\n"
+        "  body=\"${STUB_GET_RESP:-{}}\"\n"
+        "  code=\"${STUB_GET_CODE:-200}\"\n"
+        "fi\n"
+        "if [ -n \"$out\" ]; then printf '%s' \"$body\" > \"$out\"; else printf '%s' \"$body\"; fi\n"
+        "printf '%s' \"$code\"\n"
+        "exit 0\n"
+    )
+    curl.chmod(0o755)
+    return bin_dir
+
+
+@requires_gpg
+def test_pager_sh_gpg_publish_sends_only_the_public_key(tmp_path):
+    home, armor, fpr = _gen_pgp_keypair(tmp_path)
+    bin_dir = _stub_key_curl(tmp_path)
+    pub_file = tmp_path / "my.asc"
+    pub_file.write_text(armor)
+    secret = subprocess.run(
+        ["gpg", "--homedir", str(home), "--batch", "--armor", "--export-secret-keys", "key@example.com"],
+        capture_output=True, check=True,
+    ).stdout.decode()
+    secret_file = tmp_path / "my-secret.asc"
+    secret_file.write_text(secret)
+    log = tmp_path / "curl.log"
+    put_body = tmp_path / "put.json"
+
+    def run(args, extra_env=None):
+        env = dict(os.environ)
+        env.update({
+            "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+            "PAGER_URL": "http://stub",
+            "STUB_CURL_LOG": str(log),
+            "STUB_PUT_BODY": str(put_body),
+            "STUB_PUT_RESP": json.dumps({"uuid": "x", "fingerprint": fpr, "ttl_seconds": 259200, "expires_at": 1798400000, "created_at": 1798140800}),
+            "STUB_PUT_CODE": "200",
+            "GNUPGHOME": str(tmp_path / "empty-gnupg"),
+        })
+        (tmp_path / "empty-gnupg").mkdir(exist_ok=True)
+        (tmp_path / "empty-gnupg").chmod(0o700)
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["sh", "sample/pager.sh", "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006"] + args,
+            cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True,
+        )
+
+    # public key file: published inline, server default TTL (no ttl_seconds)
+    result = run(["--gpg-publish", str(pub_file)])
+    assert result.returncode == 0, result.stderr
+    assert fpr in result.stdout and "ttl 259200 s" in result.stdout
+    body = json.loads(put_body.read_text())
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in body["key"] and "PRIVATE KEY" not in body["key"]
+    assert "ttl_seconds" not in body
+    assert f"PUT http://stub/mailboxes/8f4812af-ffe1-484f-b73f-314a3e01b006/key" in log.read_text()
+    # private key file: only the public part is ever uploaded
+    result = run(["--gpg-publish", str(secret_file), "--gpg-ttl", "2"])
+    assert result.returncode == 0, result.stderr
+    body = json.loads(put_body.read_text())
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in body["key"] and "PRIVATE KEY" not in body["key"]
+    assert body["ttl_seconds"] == 2 * 86400
+    # inline armored key
+    result = run(["--gpg-publish", armor])
+    assert result.returncode == 0, result.stderr
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in json.loads(put_body.read_text())["key"]
+    # keyring selector (exported from the local keyring)
+    result = run(["--gpg-publish", "key@example.com"], {"GNUPGHOME": str(home)})
+    assert result.returncode == 0, result.stderr
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in json.loads(put_body.read_text())["key"]
+    # a server rejection is an error (and no plaintext key is sent anywhere)
+    result = run(["--gpg-publish", str(pub_file)], {"STUB_PUT_CODE": "400", "STUB_PUT_RESP": "invalid key"})
+    assert result.returncode != 0 and "HTTP 400" in result.stderr
+    # bad inputs fail before any request
+    assert run(["--gpg-publish", "no-such-key-id"]).returncode != 0
+    assert run(["--gpg-publish", str(pub_file), "--gpg-ttl", "0"]).returncode != 0
+    assert run(["--gpg-publish", str(pub_file), "--gpg-out", "x"]).returncode != 0
+    assert run(["--gpg-fetch", "8f4812af-ffe1-484f-b73f-314a3e01b006", "--gpg-ttl", "2"]).returncode != 0
+
+
+@requires_gpg
+def test_pager_sh_gpg_fetch_caches_one_shot_and_detects_key_change(tmp_path):
+    home, armor, fpr = _gen_pgp_keypair(tmp_path, email="a@example.com")
+    _, armor2, fpr2 = _gen_pgp_keypair(tmp_path / "second", email="b@example.com")
+    bin_dir = _stub_key_curl(tmp_path)
+    cache = tmp_path / "keys"
+    fetch_uuid = "8f4812af-ffe1-484f-b73f-314a3e01b006"
+    own_uuid = "71f9ba86-71ad-45a6-a8fe-75e68621b8af"
+    now = time.time()
+    resp = json.dumps({"uuid": fetch_uuid, "key": armor, "fingerprint": fpr, "created_at": now,
+                       "expires_at": now + 3 * 86400, "ttl_seconds": 3 * 86400, "server_time": now})
+    resp2 = json.dumps({"uuid": fetch_uuid, "key": armor2, "fingerprint": fpr2, "created_at": now,
+                        "expires_at": now + 3 * 86400, "ttl_seconds": 3 * 86400, "server_time": now})
+
+    def run(args, get_resp=resp, get_code="200"):
+        env = dict(os.environ)
+        env.update({
+            "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+            "PAGER_URL": "http://stub",
+            "PAGER_KEY_CACHE": str(cache),
+            "STUB_CURL_LOG": str(tmp_path / "curl.log"),
+            "STUB_PUT_BODY": str(tmp_path / "put.json"),
+            "STUB_GET_RESP": get_resp,
+            "STUB_GET_CODE": get_code,
+        })
+        return subprocess.run(
+            ["sh", "sample/pager.sh"] + args,
+            cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True,
+        )
+
+    # fetch to a file: the server returns the key (consumed there), cache is filled
+    out_file = tmp_path / "peer.asc"
+    result = run(["--gpg-fetch", fetch_uuid, "--gpg-out", str(out_file)])
+    assert result.returncode == 0, result.stderr
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in out_file.read_text()
+    assert result.stdout == ""
+    assert fpr in result.stderr and "from server" in result.stderr
+    assert (cache / f"{fetch_uuid}.asc").exists() and (cache / f"{fetch_uuid}.meta").exists()
+    assert ((cache / f"{fetch_uuid}.asc").stat().st_mode & 0o777) == 0o600
+    assert f"fingerprint={fpr}" in (cache / f"{fetch_uuid}.meta").read_text()
+    # stdout mode: the armored key on stdout, diagnostics on stderr
+    result = run(["--gpg-fetch", fetch_uuid])
+    assert result.returncode == 0, result.stderr
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in result.stdout and fpr in result.stderr
+    # server 404 (already consumed): falls back to the still-valid cached key
+    result = run(["--gpg-fetch", fetch_uuid], get_resp="", get_code="404")
+    assert result.returncode == 0, result.stderr
+    assert "BEGIN PGP PUBLIC KEY BLOCK" in result.stdout and "from cache" in result.stderr
+    # old cached fingerprint -> a different key on the server is refused...
+    result = run(["--gpg-fetch", fetch_uuid], get_resp=resp2, get_code="200")
+    assert result.returncode != 0 and "changed" in result.stderr and "--force" in result.stderr
+    assert fpr in (cache / f"{fetch_uuid}.meta").read_text()
+    # ...unless --force is given, which updates the cache
+    result = run(["--gpg-fetch", fetch_uuid, "--force"], get_resp=resp2, get_code="200")
+    assert result.returncode == 0, result.stderr
+    assert fpr2 in (cache / f"{fetch_uuid}.meta").read_text()
+    # expired cache and no server key -> clear error, no stale key used
+    meta = cache / f"{fetch_uuid}.meta"
+    meta.write_text(meta.read_text().replace(str(int(now + 3 * 86400)), str(int(now) - 10)))
+    result = run(["--gpg-fetch", fetch_uuid], get_resp="", get_code="404")
+    assert result.returncode != 0 and "expired" in result.stderr
+    # unknown UUID: no server key and no cache
+    result = run(["--gpg-fetch", "44444444-4444-4444-4444-444444444444"], get_resp="", get_code="404")
+    assert result.returncode != 0 and "no key published" in result.stderr
+    # malformed UUID is rejected locally
+    result = run(["--gpg-fetch", "not-a-uuid"])
+    assert result.returncode != 0 and "invalid UUID" in result.stderr
+
+    # --gpg <uuid>: fetch fresh (consumed server side), encrypt, send
+    meta.unlink(missing_ok=True)
+    (cache / f"{fetch_uuid}.asc").unlink(missing_ok=True)
+    result = run(["--notify", "--dry-run", "--session", own_uuid, "--gpg", fetch_uuid,
+                  "--message", "geheim bericht", "--job-id", "k1"])
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert list(payload.keys()) == ["JOB_ID", "status", "exit_code", "enc"]
+    assert fpr in result.stderr and "from server" in result.stderr
+    plain = subprocess.run(
+        ["gpg", "--homedir", str(home), "--batch", "--decrypt"],
+        input=payload["enc"].encode(), capture_output=True, check=True,
+    ).stdout.decode()
+    assert plain == "geheim bericht"
+    # second send while the server has no key: uses the cached key (TTL valid)
+    result = run(["--notify", "--dry-run", "--session", own_uuid, "--gpg", fetch_uuid,
+                  "--message", "nogmaals", "--job-id", "k2"], get_resp="", get_code="404")
+    assert result.returncode == 0, result.stderr
+    assert "from cache" in result.stderr
+    payload = json.loads(result.stdout)
+    plain = subprocess.run(
+        ["gpg", "--homedir", str(home), "--batch", "--decrypt"],
+        input=payload["enc"].encode(), capture_output=True, check=True,
+    ).stdout.decode()
+    assert plain == "nogmaals"

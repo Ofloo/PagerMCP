@@ -53,6 +53,7 @@ class MailboxStore:
         self.subscriptions: dict[str, list[Subscription]] = {}
         self.modes: dict[str, float] = {}
         self.p2p: dict[tuple[str, str], dict[str, Any]] = {}
+        self.keys: dict[str, dict[str, Any]] = {}
         if data_dir:
             path = Path(data_dir)
             path.mkdir(parents=True, exist_ok=True)
@@ -66,11 +67,13 @@ class MailboxStore:
             self.db.execute("CREATE TABLE IF NOT EXISTS mailbox_epochs (token TEXT PRIMARY KEY, epoch INTEGER NOT NULL DEFAULT 0)")
             self.db.execute("CREATE TABLE IF NOT EXISTS moved_mailboxes (token TEXT PRIMARY KEY, destination TEXT NOT NULL, epoch INTEGER NOT NULL DEFAULT 0, moved_at REAL NOT NULL DEFAULT 0)")
             self.db.execute("CREATE TABLE IF NOT EXISTS burst_mailboxes (token TEXT PRIMARY KEY, created_at REAL NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS mailbox_keys (token TEXT PRIMARY KEY, key TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at REAL NOT NULL, expires REAL NOT NULL)")
             self.db.execute("CREATE INDEX IF NOT EXISTS p2p_dedupe_expires_idx ON p2p_dedupe(expires_at)")
             self.db.execute("CREATE INDEX IF NOT EXISTS p2p_dedupe_seen_idx ON p2p_dedupe(seen_at)")
             # Purge scans these columns on every cleanup tick.
             self.db.execute("CREATE INDEX IF NOT EXISTS pages_created_idx ON pages(created)")
             self.db.execute("CREATE INDEX IF NOT EXISTS push_subscriptions_expires_idx ON push_subscriptions(expires)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS mailbox_keys_expires_idx ON mailbox_keys(expires)")
             try:
                 self.db.execute("ALTER TABLE push_subscriptions ADD COLUMN warned REAL NOT NULL DEFAULT 0")
             except sqlite3.OperationalError:
@@ -110,6 +113,7 @@ class MailboxStore:
             self.db.execute("DELETE FROM burst_mailboxes WHERE created_at < ?", (burst_cutoff,))
             self.db.execute("DELETE FROM moved_mailboxes WHERE moved_at < ?", (burst_cutoff,))
             self.db.execute("DELETE FROM invites WHERE expires <= ?", (now,))
+            self.db.execute("DELETE FROM mailbox_keys WHERE expires <= ?", (now,))
             self.db.commit()
         else:
             for token in list(self.modes):
@@ -137,6 +141,8 @@ class MailboxStore:
                 self.moved_to.pop(token, None)
                 self.moved_epochs.pop(token, None)
                 del self.moved_at[token]
+            for token in [t for t, record in self.keys.items() if record["expires_at"] <= now]:
+                del self.keys[token]
 
     def add_invite(self, slug: str, u1: str, u2, s, n, i, expires: float, scheme: str = "pagerapp", chat: bool = False) -> None:
         record = {"slug": slug, "u1": u1, "u2": u2, "s": s, "n": n, "i": i, "expires": expires, "scheme": scheme, "chat": chat}
@@ -174,6 +180,49 @@ class MailboxStore:
         else:
             self.invites.pop(slug, None)
 
+    def put_key(self, token: str, key: str, fingerprint: str, created_at: float, expires_at: float) -> dict:
+        """Cache a mailbox's public key for a short TTL (one current key per mailbox)."""
+        record = {"key": key, "fingerprint": fingerprint, "created_at": created_at, "expires_at": expires_at}
+        with self.lock:
+            if self.db:
+                self.db.execute("INSERT OR REPLACE INTO mailbox_keys (token, key, fingerprint, created_at, expires) VALUES (?, ?, ?, ?, ?)", (token, key, fingerprint, created_at, expires_at))
+                self.db.commit()
+            else:
+                self.keys[token] = record
+        return record
+
+    def get_key(self, token: str, consume: bool = False) -> dict | None:
+        """The cached public key for a mailbox, or None when absent/expired.
+
+        consume=True is the one-shot handoff: the key is returned once and
+        removed from the cache immediately (no lingering copy).
+        """
+        now = time.time()
+        with self.lock:
+            if self.db:
+                row = self.db.execute("SELECT key, fingerprint, created_at, expires FROM mailbox_keys WHERE token = ?", (token,)).fetchone()
+                record = {"key": row[0], "fingerprint": row[1], "created_at": row[2], "expires_at": row[3]} if row else None
+            else:
+                record = dict(self.keys[token]) if token in self.keys else None
+            if record is None:
+                return None
+            expired = record["expires_at"] <= now
+            if expired or consume:
+                if self.db:
+                    self.db.execute("DELETE FROM mailbox_keys WHERE token = ?", (token,))
+                    self.db.commit()
+                else:
+                    self.keys.pop(token, None)
+            return None if expired else record
+
+    def delete_key(self, token: str) -> bool:
+        with self.lock:
+            if self.db:
+                cur = self.db.execute("DELETE FROM mailbox_keys WHERE token = ?", (token,))
+                self.db.commit()
+                return cur.rowcount > 0
+            return self.keys.pop(token, None) is not None
+
     def epoch(self, token: str) -> int:
         if self.db:
             row = self.db.execute("SELECT epoch FROM mailbox_epochs WHERE token = ?", (token,)).fetchone()
@@ -208,6 +257,9 @@ class MailboxStore:
                 state["created_at"] = row[0]
         elif token in self.burst:
             state["created_at"] = self.burst[token]
+        key_record = self.get_key(token)
+        if key_record:
+            state["key"] = key_record
         return state
 
     def import_mailbox(self, state: dict) -> None:
@@ -224,6 +276,7 @@ class MailboxStore:
         for sub in state.get("subscriptions", []):
             self.add_subscription(token, sub["channel"], sub["endpoint"], sub.get("keys"))
         self.set_epoch(token, int(state.get("epoch", 0)))
+        self._import_key(token, state.get("key"))
 
     def delete_mailbox(self, token: str) -> None:
         """After a successful move the local state is gone (no tombstone/redirect)."""
@@ -233,12 +286,14 @@ class MailboxStore:
             self.db.execute("DELETE FROM mailbox_modes WHERE token = ?", (token,))
             self.db.execute("DELETE FROM mailboxes WHERE token = ?", (token,))
             self.db.execute("DELETE FROM mailbox_epochs WHERE token = ?", (token,))
+            self.db.execute("DELETE FROM mailbox_keys WHERE token = ?", (token,))
             self.db.commit()
         else:
             self.mailboxes.pop(token, None)
             self.subscriptions.pop(token, None)
             self.modes.pop(token, None)
             self.epochs.pop(token, None)
+            self.keys.pop(token, None)
 
     def mark_moved(self, token: str, destination: str, epoch: int = 0) -> None:
         now = time.time()
@@ -324,6 +379,27 @@ class MailboxStore:
         for sub in state.get("subscriptions", []):
             self.add_subscription(token, sub["channel"], sub["endpoint"], sub.get("keys"))
         self.set_epoch(token, max(self.epoch(token), int(state.get("epoch", 0))))
+        self._import_key(token, state.get("key"))
+
+    def _import_key(self, token: str, record) -> None:
+        """Import a key record from a move/merge; never replace a newer local one."""
+        if not isinstance(record, dict):
+            return
+        key = record.get("key")
+        fingerprint = record.get("fingerprint")
+        if not isinstance(key, str) or not isinstance(fingerprint, str):
+            return
+        try:
+            created_at = float(record.get("created_at", 0))
+            expires_at = float(record.get("expires_at", 0))
+        except (TypeError, ValueError):
+            return
+        if expires_at <= time.time():
+            return
+        existing = self.get_key(token)
+        if existing and existing["created_at"] > created_at:
+            return
+        self.put_key(token, key, fingerprint, created_at, expires_at)
 
     def mailbox_tokens(self) -> list[str]:
         """All mailbox tokens this instance knows (for mesh ownership checks)."""

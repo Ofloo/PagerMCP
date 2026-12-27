@@ -40,7 +40,7 @@ except ImportError:
     qrcode = None
 
 from . import __build__, __version__
-from .gpgkeys import GpgKeyring
+from .gpgkeys import GpgKeyring, parse_public_key
 from .invite import contact_uri, new_slug
 from .mesh import Mesh
 from .storage import MailboxStore
@@ -221,6 +221,12 @@ def build_app() -> web.Application:
     # Invite links: TTL + the URI scheme prefix, advertised via /settings.
     invite_ttl = int(os.getenv("INVITE_TTL_SECONDS", "86400"))
     invite_scheme = os.getenv("INVITE_SCHEME", "pagerapp")
+    # Per-mailbox public-key cache: a short-lived, one-shot handoff for
+    # pager.sh --gpg <uuid>. KEY_TTL_DAYS defaults to 3 days and is always
+    # clamped to the message retention (a key never outlives a message).
+    key_ttl = env_float("KEY_TTL_DAYS", 3)
+    key_ttl_max = min(key_ttl, store.message_ttl) if store.message_ttl else key_ttl
+    key_max_bytes = int(os.getenv("KEY_MAX_BYTES", "32768"))
 
     # Cap on simultaneously open long-lived connections (/wait futures + SSE
     # subscribers) per mailbox, so one client cannot pin unlimited coroutines
@@ -294,6 +300,7 @@ def build_app() -> web.Application:
         },
         "connections": {"max_per_mailbox": max_conns},
         "invites": {"ttl_seconds": invite_ttl, "scheme": invite_scheme},
+        "keys": {"ttl_seconds": key_ttl_max, "max_ttl_seconds": key_ttl_max, "max_bytes": key_max_bytes},
         "mesh": {"enabled": mesh.enabled, "peers": len(mesh.peers), "hash_period_seconds": mesh.hash_period, "max_hops": mesh.max_hops, "open_queries": mesh_open_queries},
         "persistence": store.db is not None,
     }
@@ -365,7 +372,9 @@ def build_app() -> web.Application:
                             return web.Response(status=302, headers={"Location": target + request.path_qs})
                     # Unconfirmed, locally-created mailbox: mark it burst until
                     # reconciliation with the peers (oldest created_at wins).
-                    store.mark_burst(token, time.time())
+                    # A key-cache endpoint is not a mailbox: never mark it burst.
+                    if not request.path.rstrip("/").endswith("/key"):
+                        store.mark_burst(token, time.time())
                 elif ready and store.is_burst(token) and time.time() >= burst_checked.get(token, 0):
                     # A burst duplicate may also exist as an *owned* mailbox
                     # behind a relay. Ask the peers (rate-limited); the collected
@@ -692,6 +701,83 @@ def build_app() -> web.Application:
         store.merge_import(body)
         store.clear_moved(token)
         return web.json_response({"moved": True, "uuid": token})
+
+
+    def bearer_token(request: web.Request) -> str | None:
+        header = request.headers.get("Authorization", "").strip()
+        if not header:
+            return None
+        if header.lower().startswith("bearer "):
+            return header[7:].strip()
+        return header
+
+    async def get_key(request: web.Request) -> web.Response:
+        """One-shot fetch of a mailbox's cached public key.
+
+        The key is handed out once and removed from the cache immediately:
+        it is a short-lived handoff, not a stored directory.
+        """
+        token = request.match_info["token"]
+        record = store.get_key(token, consume=True)
+        if record is None:
+            raise web.HTTPNotFound(text="no key published for this mailbox (none or expired)")
+        return web.json_response({
+            "uuid": token,
+            "key": record["key"],
+            "fingerprint": record["fingerprint"],
+            "created_at": record["created_at"],
+            "expires_at": record["expires_at"],
+            "ttl_seconds": max(0.0, record["expires_at"] - record["created_at"]),
+            "server_time": time.time(),
+        })
+
+    async def put_key(request: web.Request) -> web.Response:
+        token = request.match_info["token"]
+        supplied = bearer_token(request)
+        if supplied is not None and supplied != token:
+            raise web.HTTPForbidden(text="Bearer token does not match the mailbox UUID")
+        if not GpgKeyring.available():
+            raise web.HTTPServiceUnavailable(text="gpg is not available on this server")
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            raise web.HTTPBadRequest(text="invalid JSON") from None
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="JSON object required")
+        armored = body.get("key")
+        if not isinstance(armored, str) or not armored.strip():
+            raise web.HTTPBadRequest(text="key (armored PGP public key) is required")
+        if len(armored.encode()) > key_max_bytes:
+            raise web.HTTPBadRequest(text=f"key exceeds the maximum size ({key_max_bytes} bytes)")
+        try:
+            uuid.UUID(token)
+        except ValueError:
+            raise web.HTTPBadRequest(text="mailbox token must be a UUID") from None
+        if "PRIVATE KEY BLOCK" in armored:
+            raise web.HTTPBadRequest(text="private keys are not accepted")
+        parsed = parse_public_key(armored)
+        if parsed is None:
+            raise web.HTTPBadRequest(text="invalid PGP public key (one key with an encryption-capable subkey required)")
+        canonical, fingerprint, _uid = parsed
+        requested = body.get("ttl_seconds")
+        if requested is not None:
+            if isinstance(requested, bool) or not isinstance(requested, (int, float)) or requested <= 0:
+                raise web.HTTPBadRequest(text="ttl_seconds must be a positive number")
+            ttl = min(float(requested), key_ttl_max)
+        else:
+            ttl = key_ttl_max
+        now = time.time()
+        expires_at = now + ttl
+        store.touch(token)
+        store.put_key(token, canonical, fingerprint, now, expires_at)
+        return web.json_response({"uuid": token, "fingerprint": fingerprint, "created_at": now, "expires_at": expires_at, "ttl_seconds": ttl})
+
+    async def delete_key(request: web.Request) -> web.Response:
+        token = request.match_info["token"]
+        supplied = bearer_token(request)
+        if supplied is not None and supplied != token:
+            raise web.HTTPForbidden(text="Bearer token does not match the mailbox UUID")
+        return web.json_response({"deleted": store.delete_key(token)})
 
     async def new_mailbox(_: web.Request) -> web.Response:
         token = str(uuid.uuid4())
@@ -1252,10 +1338,10 @@ def build_app() -> web.Application:
         if push_state["session"] is not None:
             await push_state["session"].close()
 
-    app = web.Application(client_max_size=max_bytes)
+    app = web.Application(client_max_size=max(max_bytes, key_max_bytes + 4096))
     app["store"] = store
     app.middlewares.append(mesh_discovery)
-    app.add_routes([web.get("/mesh/burst", mesh_burst), web.post("/mesh/burst", mesh_burst), web.post("/mesh/query", mesh_query), web.get("/healthz", health), web.get("/version", version), web.get("/settings", settings_endpoint), web.get("/", root), web.get("/rfc", rfc), web.get("/privacy", privacy), web.get("/doc", doc), web.get("/sample/{name}", sample), web.post("/mailboxes", new_mailbox), web.post("/mailboxes/{token}/move", move_mailbox), web.post("/mesh/move", mesh_move), web.post("/mailboxes/{token}/invite", create_invite), web.get("/invite/{slug}", get_invite), web.get("/invite/{slug}/qr", invite_qr), web.post("/notify", notify), web.get("/mailboxes/{token}/messages", pending), web.post("/mailboxes/{token}/consume", consume), web.post("/mailboxes/{token}/ack", ack), web.get("/mailboxes/{token}/wait", wait), web.get("/mailboxes/{token}/events", events), web.post("/mailboxes/{token}/subscriptions", add_subscription), web.get("/mailboxes/{token}/subscriptions", list_subscriptions), web.delete("/mailboxes/{token}/subscriptions/{sub_id}", remove_subscription), web.delete("/mailboxes/{token}/subscriptions", remove_subscriptions), web.get("/mailboxes/{token}/status", mailbox_status), web.get("/mailboxes/{token}/mode", get_mode), web.post("/mailboxes/{token}/mode", set_mode)])
+    app.add_routes([web.get("/mesh/burst", mesh_burst), web.post("/mesh/burst", mesh_burst), web.post("/mesh/query", mesh_query), web.get("/healthz", health), web.get("/version", version), web.get("/settings", settings_endpoint), web.get("/", root), web.get("/rfc", rfc), web.get("/privacy", privacy), web.get("/doc", doc), web.get("/sample/{name}", sample), web.post("/mailboxes", new_mailbox), web.post("/mailboxes/{token}/move", move_mailbox), web.post("/mesh/move", mesh_move), web.post("/mailboxes/{token}/invite", create_invite), web.get("/invite/{slug}", get_invite), web.get("/invite/{slug}/qr", invite_qr), web.get("/mailboxes/{token}/key", get_key), web.put("/mailboxes/{token}/key", put_key), web.delete("/mailboxes/{token}/key", delete_key), web.post("/notify", notify), web.get("/mailboxes/{token}/messages", pending), web.post("/mailboxes/{token}/consume", consume), web.post("/mailboxes/{token}/ack", ack), web.get("/mailboxes/{token}/wait", wait), web.get("/mailboxes/{token}/events", events), web.post("/mailboxes/{token}/subscriptions", add_subscription), web.get("/mailboxes/{token}/subscriptions", list_subscriptions), web.delete("/mailboxes/{token}/subscriptions/{sub_id}", remove_subscription), web.delete("/mailboxes/{token}/subscriptions", remove_subscriptions), web.get("/mailboxes/{token}/status", mailbox_status), web.get("/mailboxes/{token}/mode", get_mode), web.post("/mailboxes/{token}/mode", set_mode)])
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     return app

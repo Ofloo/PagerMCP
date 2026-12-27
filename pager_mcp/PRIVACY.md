@@ -5,6 +5,18 @@ payload-logs bij. De enige data die bewaard wordt is de inhoud van je mailbox: d
 berichten in de wachtrij, in het geheugen of in `DATA_DIR` (SQLite). Berichten
 verlopen standaard na 7 dagen, en een lege, ongebruikte mailbox na 30 dagen.
 
+## Public-key cache
+
+Een mailbox kan tijdelijk de **publieke** GPG-sleutel van de eigenaar bewaren
+(`PUT /mailboxes/{uuid}/key`), zodat anderen versleuteld kunnen pagen zonder
+voorafgaande sleuteluitwisseling. De sleutel is per definitie publiek, wordt
+hooguit `KEY_TTL_DAYS` (standaard **3 dagen**, nooit langer dan de bericht-TTL)
+bewaard en wordt **direct verwijderd zodra hij eenmalig is opgehaald**
+(`GET /mailboxes/{uuid}/key`); een nooit opgehaalde sleutel verloopt na de TTL.
+De server bewaart nooit private sleutels (die worden bij publicatie geweigerd).
+De lokale cache van `pager.sh` (`~/.config/pager/keys/<uuid>.asc`) bevat
+alleen publieke sleutels met fingerprint/vervaltijd en verloopt mee.
+
 ## Federatie (peer mesh)
 
 Peers zien bij een lookup alleen een **roterende hash** van een mailbox-UUID

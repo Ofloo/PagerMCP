@@ -91,6 +91,25 @@ geen P2P-transport (`p2p-protocol.md`), geen server-/mesh-wijzigingen.
 - Afstemmen met de PagerAPP-agent: exacte contact-QR-parameters (`u1`/`u2`),
   `pub`/`enc`-formaat en renewal-berichten.
 
+## Per-mailbox public-key cache voor pager.sh (v0.20.0)
+
+**Status: GEÏMPLEMENTEERD in v0.20.0.** `PUT/GET/DELETE /mailboxes/{uuid}/key`:
+de publieke sleutel is een kortlevende cache per mailbox (inline; geen
+share.h4ck.io), TTL `KEY_TTL_DAYS=3` geclampt op `min(KEY_TTL_DAYS,
+MESSAGE_TTL_DAYS)`; **`GET` is eenmalig** (consumeert de entry direct; nooit
+3 dagen laten staan), daarna 404; key-record lift mee met move/export en
+mesh-302; `/settings.keys`. `pager.sh`: `--gpg-publish <key>` (inline/bestand/
+keyring-id; alleen publiek deel), `--gpg-fetch <uuid>` (stdout armored key,
+`--gpg-out`, lokale TOFU-cache `~/.config/pager/keys/<uuid>.asc`),
+`--gpg <uuid>` (haalt steeds vers op; key-change → fout tenzij `--force`),
+`--gpg-ttl`, `--force`, `KEY_MAX_BYTES`. PagerAPP 0.1.273 publiceert
+automatisch (bij Generate/Extend/New key, app-start en tijdens pollen max 1x
+per 24 u) voor de hoofdpostbus en elke pagina-adres-postbus, vergelijkt de
+teruggegeven fingerprint en gebruikt `GET /key` niet. Encryptiegrens: de
+`enc`-blob is client-meta; server-meta (`PROJECT`, `JOB_ID`, `status`,
+`exit_code`, `p2p...`) blijft in de bovenliggende JSON en wordt niet
+versleuteld.
+
 ## Split-brain / burst reconciliation (v0.17.0)
 
 **Status: GEÏMPLEMENTEERD in v0.17.0.** Een mailbox die ontstaat terwijl een

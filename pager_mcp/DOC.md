@@ -135,6 +135,7 @@ A client can configure itself entirely from `GET /settings`:
 | `connections.max_per_mailbox` | cap on open `/wait`+`/events` |
 | `subscriptions` | channels, lease/warn, `identity`, `identity_period_seconds` |
 | `p2p` | dedupe policy, `gpg_enabled`, `public_key`, `key_id` |
+| `keys` | per-mailbox public-key cache TTL and size (`ttl_seconds`, `max_ttl_seconds`, `max_bytes`) |
 | `persistence` | whether a `DATA_DIR` SQLite store is used |
 
 The core is a **plain UUID mailbox**. Every extra feature is **opt-in per
@@ -232,6 +233,16 @@ delete. A failed confirmation keeps the source's copy and the client may
 retry: an equal epoch is accepted idempotently (merge). Tombstones store their
 epoch and expire with `MAILBOX_TTL_DAYS`; a higher-epoch move back clears them
 (no redirect loop), a lower one is refused.
+
+## Public-key cache
+
+`PUT /mailboxes/{uuid}/key` caches the owner's GPG public key
+(`{"key": "<armored>"}`, Bearer = mailbox UUID) for `KEY_TTL_DAYS` (default 3
+days, capped by the message TTL). `GET /mailboxes/{uuid}/key` is a one-shot
+handoff: it returns the key with its fingerprint and removes it immediately;
+`DELETE /mailboxes/{uuid}/key` withdraws it. The record moves with the mailbox
+and is served through the mesh like any other mailbox route. `pager.sh` uses it
+via `--gpg-publish`, `--gpg-fetch <uuid>` and `--gpg <uuid>`.
 
 ## 10. Handy endpoints
 

@@ -50,6 +50,51 @@ def _gpg(home: Path, *args: str, input_bytes: bytes | None = None) -> subprocess
     )
 
 
+def parse_public_key(armored: str) -> tuple[str, str, str] | None:
+    """Validate an armored PGP public key for the per-mailbox key cache.
+
+    Returns (canonical_armored, fingerprint, uid) or None when the input is not
+    a usable public key: invalid armor, a private key block, more than one
+    primary key, or no encryption-capable key/subkey. The key is never trusted
+    beyond this check; the caller stores the canonical public export.
+    """
+    if _GPG_BIN is None or "PRIVATE KEY BLOCK" in armored:
+        return None
+    home = Path(tempfile.mkdtemp(prefix="pagermcp-key-"))
+    try:
+        home.chmod(0o700)
+        imported = _gpg(home, "--import", input_bytes=armored.encode())
+        if imported.returncode != 0:
+            return None
+        if _gpg(home, "--list-secret-keys", "--with-colons").stdout.strip():
+            return None
+        listing = _gpg(home, "--list-keys", "--with-colons")
+        if listing.returncode != 0:
+            return None
+        lines = listing.stdout.decode().splitlines()
+        if len([line for line in lines if line.startswith("pub:")]) != 1:
+            return None
+        fingerprint = ""
+        uid = ""
+        can_encrypt = False
+        for line in lines:
+            fields = line.split(":")
+            if line.startswith("fpr:") and not fingerprint:
+                fingerprint = fields[9]
+            elif line.startswith("uid:") and not uid:
+                uid = fields[9]
+            elif line.startswith(("pub:", "sub:")) and len(fields) > 11 and "e" in fields[11].lower():
+                can_encrypt = True
+        if not fingerprint or not can_encrypt:
+            return None
+        exported = _gpg(home, "--armor", "--export", fingerprint)
+        if exported.returncode != 0 or not exported.stdout:
+            return None
+        return exported.stdout.decode(), fingerprint, uid
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 class GpgKeyring:
     def __init__(self, data_dir: str | None) -> None:
         if data_dir:
