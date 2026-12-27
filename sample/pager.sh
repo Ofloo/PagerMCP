@@ -368,6 +368,8 @@ fetch_key() {
     fi
     asc="$KEY_CACHE_DIR/$key_uuid.asc"
     meta="$KEY_CACHE_DIR/$key_uuid.meta"
+    pending_asc="$KEY_CACHE_DIR/$key_uuid.pending.asc"
+    pending_meta="$KEY_CACHE_DIR/$key_uuid.pending.meta"
     work=$(mktemp -d 2>/dev/null) || { echo "pager.sh: cannot create a temp directory" >&2; return 1; }
     code=$(curl -sS --max-time 15 -L --max-redirs 5 -H "Accept: application/json" \
         -o "$work/resp" -w '%{http_code}' \
@@ -395,17 +397,28 @@ fetch_key() {
             rm -rf "$work"
             return 1
         fi
+        expires_int=${expires_at%%.*}
+        case "$expires_int" in ''|*[!0-9]*) expires_int="" ;; esac
         if [ -f "$meta" ]; then
             old_fpr=$(sed -n 's/^fingerprint=//p' "$meta" | head -n 1)
             if [ -n "$old_fpr" ] && [ "$old_fpr" != "$fpr" ] && [ "$FORCE" -ne 1 ]; then
+                # The one-shot GET already consumed the new key on the server, so
+                # stash it as pending: --force can still accept it without a
+                # republish (the active cache stays on the old fingerprint).
+                cp "$work/canon/pub.asc" "$pending_asc" && chmod 600 "$pending_asc" 2>/dev/null || true
+                {
+                    printf 'fingerprint=%s\n' "$fpr"
+                    printf 'uid=%s\n' "$uid"
+                    printf 'expires_at=%s\n' "$expires_int"
+                    printf 'fetched_at=%s\n' "$(date +%s)"
+                } > "$pending_meta"
+                chmod 600 "$pending_meta" 2>/dev/null || true
                 echo "pager.sh: key for $key_uuid changed (cached $old_fpr, server $fpr); use --force to accept" >&2
                 rm -rf "$work"
                 return 1
             fi
         fi
         cp "$work/canon/pub.asc" "$asc" && chmod 600 "$asc" 2>/dev/null || true
-        expires_int=${expires_at%%.*}
-        case "$expires_int" in ''|*[!0-9]*) expires_int="" ;; esac
         {
             printf 'fingerprint=%s\n' "$fpr"
             printf 'uid=%s\n' "$uid"
@@ -413,9 +426,24 @@ fetch_key() {
             printf 'fetched_at=%s\n' "$(date +%s)"
         } > "$meta"
         chmod 600 "$meta" 2>/dev/null || true
+        rm -f "$pending_asc" "$pending_meta" 2>/dev/null || true
         KEY_SOURCE=server
         KEY_EXPIRES_AT="$expires_int"
     elif [ "$code" = "404" ]; then
+        # --force after a refused change: accept the stashed pending key (the
+        # one-shot GET consumed it on the server, so there is nothing to fetch).
+        if [ "$FORCE" -eq 1 ] && [ -s "$pending_asc" ] && [ -f "$pending_meta" ]; then
+            p_fpr=$(sed -n 's/^fingerprint=//p' "$pending_meta" | head -n 1)
+            p_exp=$(sed -n 's/^expires_at=//p' "$pending_meta" | head -n 1)
+            case "$p_exp" in ''|*[!0-9]*) p_exp="" ;; esac
+            if [ -n "$p_fpr" ] && { [ -z "$p_exp" ] || [ "$(date +%s)" -lt "$p_exp" ]; }; then
+                mv "$pending_asc" "$asc" && chmod 600 "$asc" 2>/dev/null || true
+                mv "$pending_meta" "$meta"
+                printf 'pager.sh: accepted changed key %s for %s (pending, --force)\n' "$p_fpr" "$key_uuid" >&2
+            else
+                rm -f "$pending_asc" "$pending_meta" 2>/dev/null || true
+            fi
+        fi
         if [ ! -s "$asc" ] || [ ! -f "$meta" ]; then
             echo "pager.sh: no key published for $key_uuid (ask the owner to publish it, e.g. pager.sh --gpg-publish)" >&2
             rm -rf "$work"

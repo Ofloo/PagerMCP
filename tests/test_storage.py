@@ -3168,14 +3168,25 @@ def test_pager_sh_gpg_fetch_caches_one_shot_and_detects_key_change(tmp_path):
     result = run(["--gpg-fetch", fetch_uuid], get_resp="", get_code="404")
     assert result.returncode == 0, result.stderr
     assert "BEGIN PGP PUBLIC KEY BLOCK" in result.stdout and "from cache" in result.stderr
-    # old cached fingerprint -> a different key on the server is refused...
+    # old cached fingerprint -> a different key on the server is refused; the
+    # one-shot GET already consumed it, so it is stashed as pending (the active
+    # cache stays on the old fingerprint)
     result = run(["--gpg-fetch", fetch_uuid], get_resp=resp2, get_code="200")
     assert result.returncode != 0 and "changed" in result.stderr and "--force" in result.stderr
     assert fpr in (cache / f"{fetch_uuid}.meta").read_text()
-    # ...unless --force is given, which updates the cache
-    result = run(["--gpg-fetch", fetch_uuid, "--force"], get_resp=resp2, get_code="200")
+    assert (cache / f"{fetch_uuid}.pending.asc").exists()
+    # server now 404 (consumed): without --force the old cached key is still used
+    result = run(["--gpg-fetch", fetch_uuid], get_resp="", get_code="404")
+    assert result.returncode == 0 and fpr in result.stderr and "from cache" in result.stderr
+    # --force accepts the pending changed key without needing a republish
+    result = run(["--gpg-fetch", fetch_uuid, "--force"], get_resp="", get_code="404")
     assert result.returncode == 0, result.stderr
-    assert fpr2 in (cache / f"{fetch_uuid}.meta").read_text()
+    assert fpr2 in (cache / f"{fetch_uuid}.meta").read_text() and "pending" in result.stderr
+    assert not (cache / f"{fetch_uuid}.pending.asc").exists()
+    # --force on a fresh 200 also accepts a changed key directly
+    result = run(["--gpg-fetch", fetch_uuid, "--force"], get_resp=resp, get_code="200")
+    assert result.returncode == 0, result.stderr
+    assert fpr in (cache / f"{fetch_uuid}.meta").read_text()
     # expired cache and no server key -> clear error, no stale key used
     meta = cache / f"{fetch_uuid}.meta"
     meta.write_text(meta.read_text().replace(str(int(now + 3 * 86400)), str(int(now) - 10)))
