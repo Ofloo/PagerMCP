@@ -93,7 +93,7 @@ geen P2P-transport (`p2p-protocol.md`), geen server-/mesh-wijzigingen.
 
 ## Per-mailbox public-key cache voor pager.sh (v0.20.0)
 
-**Status: GEÏMPLEMENTEERD in v0.20.0.** `PUT/GET/DELETE /mailboxes/{uuid}/key`:
+**Status: GEÏMPLEMENTEERD in v0.20.0; pending-fix in v0.20.1.** `PUT/GET/DELETE /mailboxes/{uuid}/key`:
 de publieke sleutel is een kortlevende cache per mailbox (inline; geen
 share.h4ck.io), TTL `KEY_TTL_DAYS=3` geclampt op `min(KEY_TTL_DAYS,
 MESSAGE_TTL_DAYS)`; **`GET` is eenmalig** (consumeert de entry direct; nooit
@@ -101,7 +101,9 @@ MESSAGE_TTL_DAYS)`; **`GET` is eenmalig** (consumeert de entry direct; nooit
 mesh-302; `/settings.keys`. `pager.sh`: `--gpg-publish <key>` (inline/bestand/
 keyring-id; alleen publiek deel), `--gpg-fetch <uuid>` (stdout armored key,
 `--gpg-out`, lokale TOFU-cache `~/.config/pager/keys/<uuid>.asc`),
-`--gpg <uuid>` (haalt steeds vers op; key-change → fout tenzij `--force`),
+`--gpg <uuid>` (haalt steeds vers op; key-change → fout tenzij `--force`;
+een geweigerde nieuwe sleutel wordt als pending bewaard zodat `--force` hem
+zonder herpublicatie accepteert — in de images vanaf v0.20.1),
 `--gpg-ttl`, `--force`, `KEY_MAX_BYTES`. PagerAPP 0.1.273 publiceert
 automatisch (bij Generate/Extend/New key, app-start en tijdens pollen max 1x
 per 24 u) voor de hoofdpostbus en elke pagina-adres-postbus, vergelijkt de
