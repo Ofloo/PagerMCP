@@ -186,6 +186,11 @@ client                instance B (unknown UUID)       instance A (owner)
   so the client walks A -> B -> C with one 302 per hop.
 - Unknown everywhere → the mailbox is simply created locally (standalone
   behaviour).
+- **`POST /notify`** for a plain mailbox owned by a peer (or already moved away)
+  gets a **307** to `<owner>/notify`; the client re-POSTs the same body and
+  `Authorization` to the owner. A successful owner lookup is cached for 60 s so
+  follow-up requests keep redirecting instead of creating a local duplicate. A
+  notify for a mailbox nobody owns is accepted locally and marked burst.
 - Queries are forwarded with a hop limit and a query-id seen-set (no loops);
   a receiver clamps an incoming budget to its own `MESH_QUERY_HOPS` (mixed
   budgets work; no amplification), while `hops > started` or `hops <= 0` is

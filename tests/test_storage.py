@@ -3224,3 +3224,125 @@ def test_pager_sh_gpg_fetch_caches_one_shot_and_detects_key_change(tmp_path):
         input=payload["enc"].encode(), capture_output=True, check=True,
     ).stdout.decode()
     assert plain == "nogmaals"
+
+
+@pytest.mark.asyncio
+async def test_mesh_notify_redirects_to_owner_and_caches_the_owner(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    url_a = "http://127.0.0.1:18895"
+    url_b = "http://127.0.0.1:18896"
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_a)
+    monkeypatch.setenv("PAGER_PEERS", url_b)
+    app_a = build_app()
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_b)
+    monkeypatch.setenv("PAGER_PEERS", url_a)
+    app_b = build_app()
+    a = TestClient(TestServer(app_a, host="127.0.0.1", port=18895))
+    b = TestClient(TestServer(app_b, host="127.0.0.1", port=18896))
+    await a.start_server()
+    await b.start_server()
+    try:
+        token = (await (await a.post("/mailboxes")).json())["uuid"]
+        # a plain notify for a mailbox owned by the peer answers 307 to the owner
+        first = await b.post("/notify", json={"message": "hello"}, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False)
+        assert first.status == 307, first.status
+        assert first.headers["Location"] == url_a + "/notify"
+        # nothing was stored locally on B (the mailbox was not created there)
+        assert app_b["store"].pending(token) == []
+        assert token not in app_b["store"].mailbox_tokens()
+        # following the redirect delivers the message on the owner
+        accepted = await a.post("/notify", json={"message": "hello"}, headers={"Authorization": f"Bearer {token}"})
+        assert accepted.status in (200, 202)
+        msgs = (await (await a.get(f"/mailboxes/{token}/messages")).json())["messages"]
+        assert [m["message"] for m in msgs] == ["hello"]
+        # a second notify within the 60s lookup cooldown still redirects: the
+        # owner URL is cached instead of creating a local duplicate
+        second = await b.post("/notify", json={"message": "again"}, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False)
+        assert second.status == 307
+        assert second.headers["Location"] == url_a + "/notify"
+        assert app_b["store"].pending(token) == []
+        delivered = await a.post("/notify", json={"message": "again"}, headers={"Authorization": f"Bearer {token}"})
+        assert delivered.status in (200, 202)
+        msgs = (await (await a.get(f"/mailboxes/{token}/messages")).json())["messages"]
+        assert [m["message"] for m in msgs] == ["hello", "again"]
+        # GET for the same foreign mailbox keeps redirecting too (cached owner)
+        probe = await b.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+        assert probe.status == 302 and probe.headers["Location"].startswith(url_a)
+    finally:
+        await a.close()
+        await b.close()
+
+
+@pytest.mark.asyncio
+async def test_mesh_notify_unknown_mailbox_is_created_locally_and_marked_burst(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    url_a = "http://127.0.0.1:18897"
+    url_b = "http://127.0.0.1:18898"
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_a)
+    monkeypatch.setenv("PAGER_PEERS", url_b)
+    app_a = build_app()
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_b)
+    monkeypatch.setenv("PAGER_PEERS", url_a)
+    app_b = build_app()
+    a = TestClient(TestServer(app_a, host="127.0.0.1", port=18897))
+    b = TestClient(TestServer(app_b, host="127.0.0.1", port=18898))
+    await a.start_server()
+    await b.start_server()
+    try:
+        fresh = str(uuid.uuid4())
+        resp = await b.post("/notify", json={"message": "local"}, headers={"Authorization": f"Bearer {fresh}"}, allow_redirects=False)
+        assert resp.status == 202
+        # the mailbox is created locally and marked burst (so the peers can
+        # reconcile it later); the burst inventory is hash-only
+        assert fresh in app_b["store"].mailbox_tokens()
+        assert app_b["store"].is_burst(fresh)
+        inventory = (await (await b.get("/mesh/burst")).json())["mailboxes"]
+        assert len(inventory) >= 1
+        assert fresh not in json.dumps(inventory)
+        assert all("hash" in entry and "token" not in entry for entry in inventory)
+        msgs = (await (await b.get(f"/mailboxes/{fresh}/messages")).json())["messages"]
+        assert [m["message"] for m in msgs] == ["local"]
+    finally:
+        await a.close()
+        await b.close()
+
+
+@pytest.mark.asyncio
+async def test_notify_to_moved_mailbox_redirects_to_new_owner(monkeypatch):
+    monkeypatch.setenv("P2P_GPG_ENABLED", "0")
+    url_a = "http://127.0.0.1:18899"
+    url_b = "http://127.0.0.1:18900"
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_a)
+    monkeypatch.setenv("PAGER_PEERS", url_b)
+    app_a = build_app()
+    monkeypatch.setenv("PAGER_PUBLIC_URL", url_b)
+    monkeypatch.setenv("PAGER_PEERS", url_a)
+    app_b = build_app()
+    a = TestClient(TestServer(app_a, host="127.0.0.1", port=18899))
+    b = TestClient(TestServer(app_b, host="127.0.0.1", port=18900))
+    await a.start_server()
+    await b.start_server()
+    try:
+        token = (await (await a.post("/mailboxes")).json())["uuid"]
+        await a.post("/notify", json={"message": "before"}, headers={"Authorization": f"Bearer {token}"})
+        moved = await a.post(f"/mailboxes/{token}/move", json={"to": url_b})
+        assert moved.status == 200 and (await moved.json())["moved"] is True
+        # a latecoming notify on the source gets a 307 to the new owner...
+        late = await a.post("/notify", json={"message": "after"}, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False)
+        assert late.status == 307, late.status
+        assert late.headers["Location"] == url_b + "/notify"
+        # ...and nothing is queued on the source
+        assert app_a["store"].pending(token) == []
+        # following the redirect delivers to the new owner (no message lost)
+        delivered = await b.post("/notify", json={"message": "after"}, headers={"Authorization": f"Bearer {token}"})
+        assert delivered.status in (200, 202)
+        msgs = (await (await b.get(f"/mailboxes/{token}/messages")).json())["messages"]
+        assert [m["message"] for m in msgs] == ["before", "after"]
+        # repeated late notify still redirects (tombstone); GET still 302s
+        late2 = await a.post("/notify", json={"message": "again"}, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False)
+        assert late2.status == 307 and late2.headers["Location"] == url_b + "/notify"
+        tomb = await a.get(f"/mailboxes/{token}/messages", allow_redirects=False)
+        assert tomb.status == 302 and tomb.headers["Location"].startswith(url_b)
+    finally:
+        await a.close()
+        await b.close()

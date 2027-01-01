@@ -255,6 +255,20 @@ def main():
         r = conn.getresponse()
         check("mesh per-hop redirect to peer's public URL", r.status == 302, f"{r.status} {r.headers.get('Location','')}")
         r.read()
+        # POST /notify for a mailbox owned by the PEER must redirect (307) to it
+        conn2 = _conn_cls(_host, _port, timeout=15)
+        nbody = json.dumps({"message": "e2e-mesh-notify"}).encode()
+        conn2.request("POST", "/notify", body=nbody, headers={"Authorization": f"Bearer {peer_uuid}", "Content-Type": "application/json"})
+        nr = conn2.getresponse()
+        nloc = nr.headers.get("Location", "")
+        nr.read()
+        check("mesh notify redirects 307 to owner", nr.status == 307 and nloc.startswith(PEER) and nloc.endswith("/notify"), f"{nr.status} {nloc}")
+        if nloc.startswith(PEER):
+            follow = _u.Request(nloc, data=nbody, method="POST", headers={"Authorization": f"Bearer {peer_uuid}", "Content-Type": "application/json"})
+            with _u.urlopen(follow, timeout=12) as fresp:
+                fstatus = fresp.status
+            pmsgs = json.loads(_u.urlopen(_u.Request(PEER + f"/mailboxes/{peer_uuid}/messages"), timeout=12).read())["messages"]
+            check("mesh notify follow delivers to owner", fstatus in (200, 202) and any(m.get("message") == "e2e-mesh-notify" for m in pmsgs), fstatus)
         # hop limit: an exhausted or inflated hop count is denied
         s, d = req("POST", "/mesh/query", {"fingerprint": "deadbeef", "query_id": str(uuidmod.uuid4()), "hops": 0})
         check("mesh hop-limit deny (hops=0)", s == 403)
@@ -297,6 +311,20 @@ def main():
         import urllib.request as _u
         msgs = json.loads(_u.urlopen(_u.Request(PEER + f"/mailboxes/{mv}/messages"), timeout=12).read())["messages"]
         check("move delivered mailbox to peer", len(msgs) == 1 and msgs[0].get("message") == "move me")
+        # a latecoming notify on the old owner redirects 307 to the new owner
+        conn = _conn_cls(_host, _port, timeout=15)
+        mbody = json.dumps({"message": "late-notify"}).encode()
+        conn.request("POST", "/notify", body=mbody, headers={"Authorization": f"Bearer {mv}", "Content-Type": "application/json"})
+        mr = conn.getresponse()
+        mloc = mr.headers.get("Location", "")
+        mr.read()
+        check("move notify redirects 307 to peer", mr.status == 307 and mloc.startswith(PEER) and mloc.endswith("/notify"), f"{mr.status} {mloc}")
+        if mloc.startswith(PEER):
+            follow = _u.Request(mloc, data=mbody, method="POST", headers={"Authorization": f"Bearer {mv}", "Content-Type": "application/json"})
+            with _u.urlopen(follow, timeout=12) as fresp:
+                fstatus = fresp.status
+            msgs2 = json.loads(_u.urlopen(_u.Request(PEER + f"/mailboxes/{mv}/messages"), timeout=12).read())["messages"]
+            check("move notify follow delivers to peer", fstatus in (200, 202) and any(m.get("message") == "late-notify" for m in msgs2), fstatus)
 
     failed = [r for r in RESULTS if not r]
     print(f"\n=== {len(RESULTS) - len(failed)}/{len(RESULTS)} geslaagd op {BASE} ===")

@@ -261,6 +261,10 @@ def build_app() -> web.Application:
     burst_checked: dict[str, float] = {}
     # Rate-limit repeated mesh lookups for the same unknown token / key.
     lookup_checked: dict[str, float] = {}
+    # Owner URL learned from a successful WHO HAS lookup, cached briefly (60s)
+    # so a follow-up request inside the lookup cooldown still redirects to the
+    # owner instead of creating a local duplicate.
+    owner_cache: dict[str, tuple[str, float]] = {}
     fingerprint_checked: dict[str, float] = {}
     subscribers: dict[str, set[Subscriber]] = {}
     static_cache = {"Cache-Control": "max-age=3600"}
@@ -344,6 +348,21 @@ def build_app() -> web.Application:
             return web.json_response(data, status=403)
         return web.json_response(data)
 
+    def remember_owner(token: str, target: str, now: float) -> None:
+        if len(owner_cache) > 4096:
+            for key in [k for k, (_, until) in owner_cache.items() if until <= now]:
+                owner_cache.pop(key, None)
+        owner_cache[token] = (target, now + 60)
+
+    def cached_owner(token: str, now: float) -> str | None:
+        hit = owner_cache.get(token)
+        if hit is None:
+            return None
+        if hit[1] > now:
+            return hit[0]
+        owner_cache.pop(token, None)
+        return None
+
     @web.middleware
     async def mesh_discovery(request: web.Request, handler):
         # Unknown mailbox on a meshed instance: WHO HAS the hash, and if a peer
@@ -365,10 +384,15 @@ def build_app() -> web.Application:
                 session = push_state["session"]
                 ready = session is not None and not session.closed
                 if token not in store.mailbox_tokens():
-                    if ready and time.time() >= lookup_checked.get(token, 0):
+                    now = time.time()
+                    cached = cached_owner(token, now)
+                    if cached:
+                        return web.Response(status=302, headers={"Location": cached + request.path_qs})
+                    if ready and now >= lookup_checked.get(token, 0):
                         lookup_checked[token] = time.time() + 60
                         target = await mesh.query(session, "mailbox", token, reconcile=reconcile_burst)
                         if target:
+                            remember_owner(token, target, now)
                             return web.Response(status=302, headers={"Location": target + request.path_qs})
                     # Unconfirmed, locally-created mailbox: mark it burst until
                     # reconciliation with the peers (oldest created_at wins).
@@ -890,6 +914,31 @@ def build_app() -> web.Application:
             # would land after the export and be lost. Tell the sender to retry
             # once the move has finished instead.
             raise web.HTTPServiceUnavailable(headers={"Retry-After": "1"}, text="mailbox is being moved; retry")
+
+        if not payload.get("p2p"):
+            # A plain mailbox is owned by exactly one instance. A latecomer
+            # after a move gets a 307 to the new owner (the tombstone), and a
+            # mailbox that lives on a peer gets a 307 to that owner (WHO HAS,
+            # rate-limited, with a short owner cache). Only when nobody owns it
+            # is the mailbox created locally — marked burst until the peers
+            # confirm (oldest created_at wins on reconciliation).
+            moved_to = store.moved_destination(token)
+            if moved_to:
+                return web.Response(status=307, headers={"Location": moved_to.rstrip("/") + "/notify"})
+            if mesh.enabled and token not in store.mailbox_tokens():
+                now = time.time()
+                cached = cached_owner(token, now)
+                if cached:
+                    return web.Response(status=307, headers={"Location": cached.rstrip("/") + "/notify"})
+                session = push_state["session"]
+                ready = session is not None and not session.closed
+                if ready and now >= lookup_checked.get(token, 0):
+                    lookup_checked[token] = now + 60
+                    target = await mesh.query(session, "mailbox", token, reconcile=reconcile_burst)
+                    if target:
+                        remember_owner(token, target, now)
+                        return web.Response(status=307, headers={"Location": target.rstrip("/") + "/notify"})
+                store.mark_burst(token, time.time())
 
         if payload.get("p2p"):
             # Opt-in idempotent delivery for P2P store-and-forward clients: several
