@@ -91,6 +91,18 @@ geen P2P-transport (`p2p-protocol.md`), geen server-/mesh-wijzigingen.
 - Afstemmen met de PagerAPP-agent: exacte contact-QR-parameters (`u1`/`u2`),
   `pub`/`enc`-formaat en renewal-berichten.
 
+## pager.sh: `--env`/`--env-file` en `/sample/pager.md` (v0.21.0)
+
+**Status: GEÏMPLEMENTEERD in v0.21.0.** `pager.sh --env <KEY[=VALUE]>`
+(herhaalbaar; `KEY=VALUE` letterlijk, `KEY` erft uit de omgeving van pager.sh) en
+`--env-file <bestand>` (regels `KEY=VALUE`, `#`-comments, optionele `export `,
+letterlijke waarden, CRLF, fouten met `bestand:regel`); volgorde telt (latere
+wint), alleen bij `--run`/stdin; lokaal via `env … sh -c`, remote via
+`env 'K=V' … sh -c '<RUN>'` (alleen als er env-entries zijn; anders ongewijzigd).
+Uitgebreide docs met voorbeelden (zenden, keys publiceren/ophalen, encryptie,
+remote, env) in `sample/pager.md`, geserveerd op `/sample/pager.md` met
+`text/markdown; charset=utf-8` (`/sample/{name}` content-type per extensie).
+
 ## Per-mailbox public-key cache voor pager.sh (v0.20.0)
 
 **Status: GEÏMPLEMENTEERD in v0.20.0; pending-fix in v0.20.1.** `PUT/GET/DELETE /mailboxes/{uuid}/key`:

@@ -28,6 +28,8 @@
 #        pager.sh --gpg-fetch <uuid> --gpg-out k.asc   # fetch the key for a mailbox
 #        pager.sh --gpg <uuid> --run "uptime"          # fetch, encrypt, send
 #
+# Full documentation and examples: /sample/pager.md on the server.
+#
 # Options:
 #   --pid <PID>            existing PID to watch
 #   --run <command>        shell command to run (foreground) and report on
@@ -38,6 +40,18 @@
 #   --ssh-key <file>       ssh identity file (-i)
 #   --ssh-port <n>         ssh port (-p)
 #   --ssh-opt <opt>        extra ssh -o option (repeatable; BatchMode=yes default)
+#   --env <KEY[=VALUE]>    set an environment variable for the command, local
+#                          or remote (repeatable): KEY=VALUE sets it literally,
+#                          KEY alone copies the value from pager.sh's own
+#                          environment (error when unset). Later entries
+#                          override earlier ones; the command inherits the rest
+#                          of the environment. Requires --run (or a command on
+#                          stdin), not --pid/--notify/--gpg-publish/--gpg-fetch.
+#   --env-file <file>      read KEY=VALUE lines from a file for the command's
+#                          environment (repeatable; blank lines and #-comments
+#                          are skipped, an optional leading "export " is
+#                          accepted, values are literal). Combine freely with
+#                          --env; later entries win.
 #   --gpg <key>            encrypt the page body (message + output) to a public
 #                          key and send it as "enc" (PagerAPP chat convention):
 #                          inline armored key, a key-file path, a key-id in the
@@ -107,8 +121,94 @@ SUCCESS_STATUS="success"; FAIL_STATUS="failed"; SUCCESS_CMD=""
 LOG=""; INTERVAL=10; TAIL=10; VERBOSE=0; NOTIFY=0; DRY_RUN=""
 GPG_KEY=""; SSH_HOST=""; SSH_USER=""; SSH_KEY=""; SSH_PORT=""; SSH_OPTS=""
 GPG_PUBLISH=""; GPG_FETCH=""; GPG_OUT=""; GPG_TTL=""; FORCE=0
+ENV_ENTRIES=""
 KEY_CACHE_DIR="${PAGER_KEY_CACHE:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/pager/keys}"
 KEY_FILE=""; KEY_FINGERPRINT=""; KEY_UID=""; KEY_EXPIRES_AT=""; KEY_SOURCE=""
+
+# --- command environment (--env / --env-file) --------------------------------
+
+valid_env_name() {
+    printf '%s\n' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'
+}
+
+# Append one KEY=VALUE entry to ENV_ENTRIES (newline-separated; values may not
+# contain newlines). $2 is an optional source label for error messages.
+add_env_entry() {
+    entry="$1"; src="${2:-}"
+    case "$entry" in
+        *=*) ;;
+        *) echo "pager.sh: invalid environment entry '$entry'${src:+ ($src)}: expected KEY=VALUE" >&2; return 1 ;;
+    esac
+    name=${entry%%=*}
+    value=${entry#*=}
+    if ! valid_env_name "$name"; then
+        echo "pager.sh: invalid environment variable name '$name'${src:+ ($src)} (use [A-Za-z_][A-Za-z0-9_]*)" >&2
+        return 1
+    fi
+    case "$value" in
+        *'
+'*) echo "pager.sh: environment value for $name${src:+ ($src)} must not contain a newline" >&2; return 1 ;;
+    esac
+    if [ -n "$ENV_ENTRIES" ]; then
+        ENV_ENTRIES="$ENV_ENTRIES
+$entry"
+    else
+        ENV_ENTRIES="$entry"
+    fi
+    return 0
+}
+
+# Handle one --env argument: KEY=VALUE, or KEY alone (copy from our environment).
+add_env_spec() {
+    spec="$1"
+    case "$spec" in
+        *=*) add_env_entry "$spec" "" || return 1 ;;
+        *)
+            if ! valid_env_name "$spec"; then
+                echo "pager.sh: invalid environment variable name '$spec' in --env (use KEY or KEY=VALUE)" >&2
+                return 1
+            fi
+            if ! eval "[ -n \"\${$spec+x}\" ]"; then
+                echo "pager.sh: --env $spec: variable is not set in the environment (use --env $spec=VALUE)" >&2
+                return 1
+            fi
+            eval "val=\$$spec"
+            add_env_entry "$spec=$val" "" || return 1
+            ;;
+    esac
+    return 0
+}
+
+# Load KEY=VALUE lines from an env file into ENV_ENTRIES (literal values,
+# optional leading "export ", # comments and blank lines skipped).
+load_env_file() {
+    env_file="$1"
+    if [ ! -f "$env_file" ] || [ ! -r "$env_file" ]; then
+        echo "pager.sh: --env-file: cannot read $env_file" >&2
+        return 1
+    fi
+    env_lineno=0
+    while IFS= read -r env_line || [ -n "$env_line" ]; do
+        env_lineno=$((env_lineno + 1))
+        env_line=$(printf '%s' "$env_line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        case "$env_line" in
+            ''|'#'*) continue ;;
+        esac
+        case "$env_line" in
+            export[[:space:]]*) env_line=${env_line#export}; env_line=$(printf '%s' "$env_line" | sed -e 's/^[[:space:]]*//') ;;
+        esac
+        if ! add_env_entry "$env_line" "$env_file:$env_lineno"; then
+            return 1
+        fi
+    done < "$env_file"
+    return 0
+}
+
+# POSIX shell single-quoting: wrap in '...' and turn every ' into '\''.
+shell_quote() {
+    _sq_quoted=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$_sq_quoted"
+}
 
 json_escape() {
     # JSON allows no raw control characters: tab becomes a space, CR and other
@@ -675,6 +775,8 @@ while [ $# -gt 0 ]; do
         --ssh-port)       SSH_PORT="$2"; shift 2 ;;
         --ssh-opt)        if [ -n "$SSH_OPTS" ]; then SSH_OPTS="$SSH_OPTS
 $2"; else SSH_OPTS="$2"; fi; shift 2 ;;
+        --env)            if ! add_env_spec "$2"; then exit 1; fi; shift 2 ;;
+        --env-file)       if ! load_env_file "$2"; then exit 1; fi; shift 2 ;;
         --gpg)            GPG_KEY="$2"; shift 2 ;;
         --gpg-publish)    GPG_PUBLISH="$2"; shift 2 ;;
         --gpg-fetch)      GPG_FETCH="$2"; shift 2 ;;
@@ -721,6 +823,13 @@ if [ -n "$SSH_PORT" ]; then
     case "$SSH_PORT" in
         ''|*[!0-9]*) echo "pager.sh: --ssh-port expects a number" >&2; exit 1 ;;
     esac
+fi
+
+if [ -n "$ENV_ENTRIES" ]; then
+    if [ -n "$PID" ] || [ "$NOTIFY" -eq 1 ] || [ -n "$GPG_PUBLISH$GPG_FETCH" ]; then
+        echo "pager.sh: --env/--env-file require --run (or a command on stdin)" >&2
+        exit 1
+    fi
 fi
 
 # --gpg-publish / --gpg-fetch: standalone key-cache modes (never send a page).
@@ -844,7 +953,41 @@ execute_command() {
             done
             IFS=$_old_ifs
         fi
-        set -- "$@" "$SSH_HOST" "$RUN"
+        if [ -n "$ENV_ENTRIES" ]; then
+            # Remote command: env 'K=V' ... sh -c '<RUN>' (single-quoted for
+            # the remote shell; the RUN string is passed as one argument).
+            _remote_cmd="env"
+            _old_ifs=$IFS
+            IFS='
+'
+            case $- in *f*) _glob_was_set=1 ;; *) _glob_was_set=0 ;; esac
+            set -f
+            for _entry in $ENV_ENTRIES; do
+                _remote_cmd="$_remote_cmd $(shell_quote "$_entry")"
+            done
+            [ "$_glob_was_set" -eq 0 ] && set +f
+            IFS=$_old_ifs
+            _remote_cmd="$_remote_cmd sh -c $(shell_quote "$RUN")"
+            set -- "$@" "$SSH_HOST" "$_remote_cmd"
+        else
+            set -- "$@" "$SSH_HOST" "$RUN"
+        fi
+        "$@" >"$LOG" 2>&1
+        return $?
+    fi
+    if [ -n "$ENV_ENTRIES" ]; then
+        set -- env
+        _old_ifs=$IFS
+        IFS='
+'
+        case $- in *f*) _glob_was_set=1 ;; *) _glob_was_set=0 ;; esac
+        set -f
+        for _entry in $ENV_ENTRIES; do
+            set -- "$@" "$_entry"
+        done
+        [ "$_glob_was_set" -eq 0 ] && set +f
+        IFS=$_old_ifs
+        set -- "$@" sh -c "$RUN"
         "$@" >"$LOG" 2>&1
         return $?
     fi

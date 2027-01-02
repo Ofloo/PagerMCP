@@ -578,7 +578,13 @@ def build_app() -> web.Application:
         filepath = os.path.abspath(os.path.join(sample_dir, name))
         if not name or not filepath.startswith(os.path.abspath(sample_dir) + os.sep) or not os.path.isfile(filepath):
             raise web.HTTPNotFound()
-        return web.FileResponse(filepath, headers={**static_cache, "Content-Type": "application/x-sh"})
+        if name.endswith(".sh"):
+            media_type = "application/x-sh"
+        elif name.endswith(".md"):
+            media_type = "text/markdown; charset=utf-8"
+        else:
+            media_type = "application/octet-stream"
+        return web.FileResponse(filepath, headers={**static_cache, "Content-Type": media_type})
 
     async def create_invite(request: web.Request) -> web.Response:
         token = request.match_info["token"]

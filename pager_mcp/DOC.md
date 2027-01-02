@@ -261,3 +261,4 @@ via `--gpg-publish`, `--gpg-fetch <uuid>` and `--gpg <uuid>`.
 | `GET /privacy` | the privacy statement |
 | `GET /doc` | this page |
 | `GET /sample/pager.sh` | the wrapper for build jobs |
+| `GET /sample/pager.md` | wrapper documentation and examples (env, keys, encryption, ssh) |

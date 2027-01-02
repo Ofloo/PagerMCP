@@ -3346,3 +3346,128 @@ async def test_notify_to_moved_mailbox_redirects_to_new_owner(monkeypatch):
     finally:
         await a.close()
         await b.close()
+
+
+@pytest.mark.asyncio
+async def test_sample_endpoint_serves_pager_md_as_markdown():
+    app = build_app()
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        resp = await client.get("/sample/pager.md")
+        assert resp.status == 200
+        assert "text/markdown" in resp.headers["Content-Type"]
+        assert "max-age=3600" in resp.headers["Cache-Control"]
+        body = await resp.text()
+        assert "--env-file" in body and "--gpg-fetch" in body and "--gpg-publish" in body
+        sh_resp = await client.get("/sample/pager.sh")
+        assert "application/x-sh" in sh_resp.headers["Content-Type"]
+        assert (await client.get("/sample/missing.md")).status == 404
+    finally:
+        await client.close()
+
+
+def test_pager_sh_env_local_inherit_file_and_errors(tmp_path):
+    bin_dir = _stub_bin(tmp_path)
+    payload_file = tmp_path / "payload.json"
+    log_file = tmp_path / "env.log"
+    env_file = tmp_path / "deploy.env"
+    env_file.write_bytes(b"# comment\nexport A=fromfile\r\n\nB=x y'\nC=a=b c\n")
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+        "STUB_ARGS": str(tmp_path / "args"),
+        "STUB_PAYLOAD": str(payload_file),
+        "STUB_RC": "0",
+        "PAGER_URL": "http://stub",
+        "INHERITED_TOKEN": "tok with spaces'$x",
+    })
+    result = subprocess.run(
+        [
+            "sh", "sample/pager.sh",
+            "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006",
+            "--run", 'printf "%s|%s|%s|%s|%s" "$A" "$B" "$C" "$INHERITED_TOKEN" "$EXTRA"',
+            "--env", "A=cmdline", "--env", "INHERITED_TOKEN",
+            "--env-file", str(env_file), "--env", "EXTRA=extra val",
+            "--log", str(log_file), "--tail", "5", "--message", "env test",
+        ],
+        cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(payload_file.read_text())
+    # the later --env-file overrides the earlier --env; values stay literal
+    assert payload["logs"] == "fromfile|x y'|a=b c|tok with spaces'$x|extra val"
+
+    def run(args):
+        return subprocess.run(
+            ["sh", "sample/pager.sh", "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006"] + args,
+            cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True,
+        )
+
+    bad = run(["--run", "true", "--env", "1BAD=x"])
+    assert bad.returncode != 0 and "invalid environment variable name" in bad.stderr
+    bad = run(["--run", "true", "--env", "NO_SUCH_VAR_IN_ENV"])
+    assert bad.returncode != 0 and "not set in the environment" in bad.stderr
+    bad = run(["--run", "true", "--env-file", str(tmp_path / "missing.env")])
+    assert bad.returncode != 0 and "cannot read" in bad.stderr
+    badfile = tmp_path / "bad.env"
+    badfile.write_text("OK=1\nnot a pair\n")
+    bad = run(["--run", "true", "--env-file", str(badfile)])
+    assert bad.returncode != 0 and f"{badfile}:2" in bad.stderr
+    bad = run(["--notify", "--env", "A=1", "--message", "x"])
+    assert bad.returncode != 0 and "require --run" in bad.stderr
+    # precedence in argument order: a later --env overrides an earlier --env-file
+    result = subprocess.run(
+        ["sh", "sample/pager.sh", "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006",
+         "--run", 'printf "%s" "$A"', "--env-file", str(env_file), "--env", "A=last",
+         "--log", str(log_file), "--tail", "5", "--message", "x"],
+        cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(payload_file.read_text())["logs"] == "last"
+
+
+def test_pager_sh_env_over_ssh_quotes_values_and_keeps_plain_run_without_env(tmp_path):
+    bin_dir = tmp_path / "bin-env-ssh"
+    bin_dir.mkdir()
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-d\" ]; then printf '%s' \"$2\" > \"$STUB_PAYLOAD\"; fi; shift; done\nexit 0\n"
+    )
+    curl_stub.chmod(0o755)
+    ssh_stub = bin_dir / "ssh"
+    ssh_stub.write_text(
+        "#!/bin/sh\n"
+        "last=\"\"\n"
+        "for a in \"$@\"; do last=\"$a\"; done\n"
+        "printf '%s' \"$last\" > \"$STUB_ARGS\"\n"
+        "exec sh -c \"$last\"\n"
+    )
+    ssh_stub.chmod(0o755)
+    payload_file = tmp_path / "payload-ssh.json"
+    log_file = tmp_path / "ssh.log"
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+        "STUB_ARGS": str(tmp_path / "ssh-args"),
+        "STUB_PAYLOAD": str(payload_file),
+        "PAGER_URL": "http://stub",
+    })
+
+    def run(args):
+        return subprocess.run(
+            ["sh", "sample/pager.sh", "--session", "8f4812af-ffe1-484f-b73f-314a3e01b006",
+             "--ssh-host", "myhost", "--log", str(log_file), "--tail", "5", "--message", "m"] + args,
+            cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True, text=True,
+        )
+
+    result = run(["--run", 'printf "%s|%s|%s" "$A" "$B" "done"', "--env", "A=1", "--env", "B=x y'q $z"])
+    assert result.returncode == 0, result.stderr
+    remote = (tmp_path / "ssh-args").read_text()
+    assert remote == "env 'A=1' 'B=x y'\\''q $z' sh -c 'printf \"%s|%s|%s\" \"$A\" \"$B\" \"done\"'"
+    assert json.loads(payload_file.read_text())["logs"] == "1|x y'q $z|done"
+    # without --env the remote command is passed through unchanged
+    result = run(["--run", "echo plain"])
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "ssh-args").read_text() == "echo plain"
+    assert json.loads(payload_file.read_text())["logs"] == "plain"

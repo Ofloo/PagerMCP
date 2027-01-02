@@ -73,6 +73,9 @@ def main():
     body = d.decode() if isinstance(d, bytes) else str(d)
     check("/doc self-contained", s == 200 and "<style>" in body and "<link" not in body and "cdn." not in body)
     s, d = req("GET", "/privacy", raw=True); check("/privacy served", s == 200)
+    s, d = req("GET", "/sample/pager.md", raw=True)
+    md = d.decode() if isinstance(d, bytes) else str(d)
+    check("/sample/pager.md served", s == 200 and "--env-file" in md and "--gpg-fetch" in md)
 
     # --- mailbox / notify / wait / ack ---
     token = new_mailbox()
